@@ -17,77 +17,80 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 
 | Package | Contents |
 | --- | --- |
-| [`macos`](docs/hotkeys.md) | Global hotkeys, with a test layer that needs no permission |
+| [`macos`](docs/index.md) | Global hotkeys, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
 
 ## Installation
 
-Add the package, allowing its C calls and the two callbacks macOS makes:
+Add the package, allowing its C calls and the three callbacks macOS makes:
 
 ```sh
-blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.1.0 \
-  --allow-ffi --allow-callback stark_macos_ready --allow-callback stark_macos_tap
+blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.2.0 \
+  --allow-ffi --allow-callback stark_macos_app_changed \
+  --allow-callback stark_macos_ready --allow-callback stark_macos_tap
 blood pkg lock
 ```
 
 ## Usage
 
-### Listen for a hotkey
+### Listen for events
 
-This prints each press of Control-Command-K and hides it from other applications:
+This hides Control-Command-K from other applications, and prints each press and each application switch:
 
 ```rust
 namespace demo
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, macos.hotkeys.HotKeys.Live, macos.system.Mac } {
-        try { listen()?; 0 } catch {
-            e => {
-                std.sys.Stdio.eprintln("demo failed: ${e}")
-                1
-            }
-        }
-    }
+pub fn main() -> () fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error } {
+    provide { std.sys.Host, macos.Live } { listen()? }
 }
 
 fn shortcut() -> macos.hotkeys.Chord {
     macos.hotkeys.Chord { key: 40, modifiers: macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.CMD } }
 }
 
-fn listen() needs { macos.hotkeys.HotKeys, std.sys.Stdio } fails { macos.hotkeys.Error } {
-    let tap = macos.hotkeys.HotKeys.open(macos.hotkeys.Bindings {
-        items: [macos.hotkeys.Binding { id: 1, chord: shortcut() }]
-    })?
-    defer macos.hotkeys.HotKeys.close(move tap)
-    while macos.hotkeys.HotKeys.next(tap, .None)? is .Some(event) {
+fn bindings() -> macos.hotkeys.Bindings {
+    macos.hotkeys.Bindings { items: [macos.hotkeys.Binding { id: 1, chord: shortcut() }] }
+}
+
+fn listen() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error } {
+    let l = macos.loop.MainLoop.open()?
+    defer macos.loop.MainLoop.close(move l)
+    macos.hotkeys.HotKeys.bind(l, bindings())?
+    macos.apps.Apps.observe(l)?
+    while macos.loop.MainLoop.next(l, .None)? is .Some(event) {
         std.sys.Stdio.eprintln("${event}")
     }
 }
 ```
 
-The process needs Accessibility permission, in System Settings > Privacy & Security. A program started from a terminal uses the terminal's permission.
+Hotkeys need Accessibility permission, in System Settings > Privacy & Security. A program started from a terminal uses the terminal's permission.
 
 > [!IMPORTANT]
-> Key presses across the whole Mac wait while your program is busy between calls to `next`. Hand slow work to another thread or process.
+> While hotkeys are bound, key presses across the whole Mac wait while your program is busy between calls to `next`. Hand slow work to another thread or process.
 
-### Test without a keyboard
+### Test without a Mac desktop
 
-`HotKeys.Test` replaces the event tap, and `Keyboard` presses keys:
+`macos.fake.Mac` replaces every live layer, and `macos.fake.Control` presses keys, switches applications and moves time:
 
 ```rust
 test "the shortcut is hidden from other applications" {
-    provide { macos.hotkeys.HotKeys.Test } {
-        let tap = macos.hotkeys.HotKeys.open(macos.hotkeys.Bindings {
-            items: [macos.hotkeys.Binding { id: 1, chord: shortcut() }]
-        })?
-        defer macos.hotkeys.HotKeys.close(move tap)
-        assert macos.hotkeys.Keyboard.press(shortcut()) == .Swallow
+    provide { macos.fake.Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        macos.hotkeys.HotKeys.bind(l, bindings())?
+        assert macos.fake.Control.press(shortcut()) == .Swallow
+        assert macos.loop.MainLoop.next(l, .None)? == .Some(.Hotkey(macos.hotkeys.Hit { id: 1, chord: shortcut() }))
     }
 }
 ```
 
 ## Documentation
 
-- [Hotkeys](docs/hotkeys.md): bindings, events, errors, watching descriptors, and limits.
+Browse the [documentation index](docs/index.md):
+
+- [Main loop](docs/loop.md): events, timers, watching descriptors, and errors.
+- [Hotkeys](docs/hotkeys.md): bindings, permission, and limits.
+- [Applications](docs/apps.md): running applications and their changes.
+- [Testing](docs/testing.md): the fake Mac.
 
 ## Development
 
@@ -100,7 +103,7 @@ make external
 
 The tests do not create an event tap or need Accessibility permission. `make external` builds the example in a separate project from the last commit, because some compiler rules only apply to external packages.
 
-To try a real event tap, run `make example`, then `./listen`, and press Control-Option-Command-K.
+To try the live layers, run `make example`, then `./listen`, and press Control-Option-Command-K.
 
 ## License
 
