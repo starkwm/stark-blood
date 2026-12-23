@@ -1,0 +1,7 @@
+/// Reports standard input once it goes quiet.
+Package {
+    name: "debounce"
+    src: "src"
+    entry: "debounce.main"
+    deps: [Dep { name: "macos", allow_ffi: true }]
+}

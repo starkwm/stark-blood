@@ -11,8 +11,9 @@ test:
 
 example:
 	@$(BLOOD) build listen.main -o listen
+	@$(BLOOD) build debounce.main -o debounce
 
-# Builds the example outside this workspace, against the last commit.
+# Builds the listen example outside this workspace, against the last commit.
 external:
 	@BLOOD=$(BLOOD) sh tools/check-external.sh
 
