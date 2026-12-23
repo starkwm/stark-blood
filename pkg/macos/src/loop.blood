@@ -1,7 +1,7 @@
 /// The main run loop, shared by every source of events.
 ///
-/// Sources belong to the loop: `HotKeys.bind` and the calls below add to it, and `MainLoop.close`
-/// stops them all. Events arrive in order from one `MainLoop.next`.
+/// Sources belong to the loop: `HotKeys.bind`, `Apps.observe` and the calls below add to it, and
+/// `MainLoop.close` stops them all. Events arrive in order from one `MainLoop.next`.
 namespace macos.loop
 
 /// The open loop. It must be closed.
@@ -12,6 +12,8 @@ pub enum Event {
     Hotkey(macos.hotkeys.Hit)
     /// macOS turned the event tap off and it was turned back on. Keys may have been missed.
     HotkeysRestarted
+    /// An application launched, quit or came to the front.
+    App(macos.apps.Change)
     /// A watched descriptor is readable. This repeats until it has been read.
     Ready(i32)
     /// The timer with this id fired.

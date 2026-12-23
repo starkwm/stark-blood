@@ -12,6 +12,8 @@ pub struct Word { value: u64 }
 pub shareable extern service Mac {
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn free(address: u64) = "free"
+    fn strlen(address: u64) -> u64 = "strlen"
+    fn load_byte(mut to: u8, from: u64, size: u64) -> u64 = "memcpy"
     fn load(mut to: u64, from: u64, size: u64) -> u64 = "memcpy"
     fn store(to: u64, from: Word, size: u64) -> u64 = "memcpy"
     fn load_symbol(mut to: u64, from: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
@@ -20,6 +22,7 @@ pub shareable extern service Mac {
     fn nanosleep(time: Timespec, left: u64) -> i32 = "nanosleep"
     fn is_trusted() -> u8 = "AXIsProcessTrusted"
 
+    fn retain(object: u64) -> u64 = "CFRetain"
     fn release(object: u64) = "CFRelease"
     fn string_create(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
     fn string_compare(a: u64, b: u64, options: u64) -> i64 = "CFStringCompare"
@@ -54,6 +57,17 @@ pub shareable extern service Mac {
     fn class(name: std.ffi.CStr) -> u64 = "objc_getClass"
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send(object: u64, selector: u64) -> u64 = "objc_msgSend"
+    fn send_i32(object: u64, selector: u64) -> i32 = "objc_msgSend"
+    fn send_word(object: u64, selector: u64, value: u64) -> u64 = "objc_msgSend"
+    fn send_text(object: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
+    fn send_observer(center: u64, selector: u64, observer: u64, action: u64, name: u64, object: u64) = "objc_msgSend"
+    fn class_new(superclass: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn class_method(class: u64, selector: u64, imp: std.ffi.CFn<fn(u64, u64, u64)>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn class_register(class: u64) = "objc_registerClassPair"
+    fn class_instance(class: u64, extra: u64) -> u64 = "class_createInstance"
+    fn object_extra(object: u64) -> u64 = "object_getIndexedIvars"
+    @c_symbol("stark_macos_app_changed")
+    fn app_changed_callback() -> std.ffi.CFn<fn(u64, u64, u64)>
     fn pool_push() -> u64 = "objc_autoreleasePoolPush"
     fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
 }
@@ -73,6 +87,25 @@ pub fn cf_string(text: str) -> u64 needs { Mac } {
 
 pub fn same_string(a: u64, b: u64) -> bool needs { Mac } {
     a != 0 && b != 0 && Mac.string_compare(a, b, COMPARE_NONLITERAL) == 0
+}
+
+/// An autoreleased `NSString`.
+pub fn ns_string(text: std.ffi.CStr) -> u64 needs { Mac } {
+    Mac.send_text(Mac.class(c"NSString"), Mac.selector(c"stringWithUTF8String:"), text)
+}
+
+/// Copies an `NSString`. Null gives `.None`.
+pub fn text_of(string: u64) -> Option<str> needs { Mac } {
+    if string == 0 { return .None }
+    let at = Mac.send(string, Mac.selector(c"UTF8String"))
+    if at == 0 { return .None }
+    let bytes: Vec<u8> = []
+    for i in 0..Mac.strlen(at) {
+        let byte: u8 = 0
+        let _ = Mac.load_byte(mut byte, at + i, 1)
+        bytes.push(byte)
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
 }
 
 /// Nanoseconds since boot, not counting sleep.

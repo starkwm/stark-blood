@@ -9,13 +9,17 @@ priv const WATCHES: u64 = 2
 priv const TIMERS: u64 = 3
 /// Owned by `macos.hotkeys`: its block of words, or 0.
 const HOTKEYS: u64 = 4
-priv const STATE_WORDS: u64 = 5
+/// Owned by `macos.apps`: its observer object, or 0.
+const APP_OBSERVER: u64 = 5
+priv const STATE_WORDS: u64 = 6
 
 // An event's words: next, kind, and three values that depend on the kind.
 const HOTKEY: u64 = 0
 const RESTARTED: u64 = 1
 priv const READY: u64 = 2
 priv const TIMER: u64 = 3
+/// Its values are the change and a retained `NSRunningApplication`.
+const APP: u64 = 4
 
 priv const READ_CALLBACK: u64 = 1
 /// `kCFRunLoopRunFinished`: nothing is left to wait for.
@@ -27,6 +31,7 @@ fn state_new() -> u64 needs { macos.system.Mac } { macos.system.words(STATE_WORD
 /// Stops every source and frees the state.
 fn state_free(state: u64) needs { macos.system.Mac } {
     macos.hotkeys.stop(state)
+    macos.apps.stop(state)
     while macos.system.word(state, WATCHES) != 0 { drop_watch(state, macos.system.word(state, WATCHES), WATCHES, state) }
     let timer = macos.system.word(state, TIMERS)
     while timer != 0 {
@@ -66,6 +71,13 @@ fn take(state: u64) -> Option<Event> needs { macos.system.Mac } {
     if kind == HOTKEY {
         let modifiers = macos.keys.Modifiers { bits: c.to_u32() }
         return .Some(.Hotkey(macos.hotkeys.Hit { id: a, chord: macos.hotkeys.Chord { key: b.to_u16(), modifiers } }))
+    }
+    if kind == APP {
+        let app = macos.apps.describe(b)
+        macos.system.Mac.release(b)
+        if a == macos.apps.LAUNCHED { return .Some(.App(.Launched(move app))) }
+        if a == macos.apps.ACTIVATED { return .Some(.App(.Activated(move app))) }
+        return .Some(.App(.Quit(move app)))
     }
     if kind == READY { return .Some(.Ready(a.to_i32())) }
     if kind == TIMER { return .Some(.Timer(a)) }
@@ -252,6 +264,8 @@ pub layer MainLoop.Live: MainLoop needs { macos.system.Mac } {
     fn after(l: Loop, id: u64, delay_ns: u64) { start_timer(l.id, id, delay_ns) }
     fn cancel(l: Loop, id: u64) { cancel_timer(l.id, id) }
     fn close(move l: Loop) {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
         state_free(end_loop(move l))
         opened.with_mutex { mut is_open => is_open = false }
     }

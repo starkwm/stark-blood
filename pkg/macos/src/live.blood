@@ -1,4 +1,4 @@
 namespace macos
 
 /// Every live layer. Provide it in `main` beside `std.sys.Host`.
-pub bundle Live = { macos.system.Mac, macos.loop.MainLoop.Live, macos.hotkeys.HotKeys.Live }
+pub bundle Live = { macos.system.Mac, macos.loop.MainLoop.Live, macos.hotkeys.HotKeys.Live, macos.apps.Apps.Live }

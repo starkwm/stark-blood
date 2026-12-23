@@ -1,0 +1,42 @@
+/// Tests the live applications layer against this process, without launching anything.
+namespace macos.apps
+
+extern service Process {
+    fn getpid() -> i32 = "getpid"
+}
+
+fn this_app() -> u64 needs { macos.system.Mac, Process } {
+    let class = macos.system.Mac.class(c"NSRunningApplication")
+    macos.system.Mac.send_word(class, macos.system.Mac.selector(c"runningApplicationWithProcessIdentifier:"), Process.getpid().to_u64())
+}
+
+test "a queued change describes its application" {
+    provide { macos.system.Mac, Process } {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        // Command-line programs are only applications once AppKit has registered them.
+        let _ = macos.system.Mac.send(macos.system.Mac.class(c"NSApplication"), macos.system.Mac.selector(c"sharedApplication"))
+        let state = macos.loop.state_new()
+        defer macos.loop.state_free(state)
+        report(state, QUIT, this_app())
+        let event = macos.loop.take(state)
+        let pid = if event is .Some(.App(.Quit(app))) { app.pid } else { 0 }
+        assert pid == Process.getpid()
+    }
+}
+
+test "observing starts once, and closing the loop stops it and frees waiting changes" {
+    provide { macos.system.Mac, Process } {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        let state = macos.loop.state_new()
+        assert start(state)
+        let observer = macos.system.word(state, macos.loop.APP_OBSERVER)
+        assert start(state)
+        assert macos.system.word(state, macos.loop.APP_OBSERVER) == observer
+        stop(state)
+        stop(state)
+        assert start(state)
+        macos.loop.state_free(state)
+    }
+}

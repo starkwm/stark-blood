@@ -5,8 +5,9 @@ namespace macos.fake
 pub service Control {
     /// Presses a key and returns what the frontmost application would see.
     fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery
-    /// Sets the localized name of the frontmost application.
-    fn focus(name: str)
+    /// Brings `app` to the front, launching it if its pid is not running.
+    fn activate(app: macos.apps.App)
+    fn quit(pid: i32)
     /// Grants or removes Accessibility permission.
     fn permit(allowed: bool)
     /// Acts as if macOS had turned the event tap off.
@@ -25,7 +26,9 @@ priv struct State {
     events: Vec<macos.loop.Event> = []
     bindings: Option<macos.hotkeys.Bindings> = .None
     allowed: bool = true
-    front: str = ""
+    apps: Vec<macos.apps.App> = []
+    front: Option<macos.apps.App> = .None
+    observing: bool = false
     watched: Vec<i32> = []
     timers: Vec<Timer> = []
     now: u64 = 0
@@ -36,13 +39,15 @@ priv fn close_in(mut s: State) {
     s.is_open = false
     s.events.clear()
     s.bindings = .None
+    s.observing = false
     s.watched.clear()
     s.timers.clear()
 }
 
 priv fn press_in(mut s: State, chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery {
     let .Some(b) = s.bindings.clone() else { return .Forward }
-    if b.ignored_apps.contains(s.front) { return .Forward }
+    let front = if s.front is .Some(app) { app.name.clone() } else { "" }
+    if b.ignored_apps.contains(front) { return .Forward }
     for item in b.items {
         if item.chord.accepts(chord) {
             s.events.push(.Hotkey(macos.hotkeys.Hit { id: item.id, chord }))
@@ -50,6 +55,27 @@ priv fn press_in(mut s: State, chord: macos.hotkeys.Chord) -> macos.hotkeys.Deli
         }
     }
     .Forward
+}
+
+/// Reports `Activated` first, as macOS does for a new application.
+priv fn activate_in(mut s: State, app: macos.apps.App) {
+    let is_new = true
+    for running in s.apps { if running.pid == app.pid { is_new = false } }
+    if is_new { s.apps.push(app.clone()) }
+    s.front = .Some(app.clone())
+    if !s.observing { return }
+    s.events.push(.App(.Activated(app.clone())))
+    if is_new { s.events.push(.App(.Launched(app.clone()))) }
+}
+
+priv fn quit_in(mut s: State, pid: i32) {
+    let gone: Option<macos.apps.App> = .None
+    for app in s.apps { if app.pid == pid { gone = .Some(app.clone()) } }
+    let .Some(app) = gone else { return }
+    s.apps.retain { a => a.pid != pid }
+    let was_front = if s.front is .Some(f) { f.pid == pid } else { false }
+    if was_front { s.front = .None }
+    if s.observing { s.events.push(.App(.Quit(app.clone()))) }
 }
 
 priv fn cancel_in(mut s: State, id: u64) {
@@ -82,7 +108,7 @@ priv fn advance_in(mut s: State, ns: u64) {
     }
 }
 
-pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, Control {
+pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, Control {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
     fn open() -> macos.loop.Loop fails { macos.loop.Error } {
         if state.with_mutex({ mut s => std.mem.replace(mut s.is_open, true) }) { fail .AlreadyOpen }
@@ -124,8 +150,19 @@ pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, Control {
         let _ = l.id
         state.with_mutex { mut s => s.bindings = .None }
     }
+    fn running() -> Vec<macos.apps.App> { state.with_mutex { mut s => s.apps.clone() } }
+    fn frontmost() -> Option<macos.apps.App> { state.with_mutex { mut s => s.front.clone() } }
+    fn observe(l: macos.loop.Loop) {
+        let _ = l.id
+        state.with_mutex { mut s => s.observing = true }
+    }
+    fn unobserve(l: macos.loop.Loop) {
+        let _ = l.id
+        state.with_mutex { mut s => s.observing = false }
+    }
     fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery { state.with_mutex { mut s => press_in(mut s, chord) } }
-    fn focus(name: str) { state.with_mutex { mut s => s.front = name.clone() } }
+    fn activate(app: macos.apps.App) { state.with_mutex { mut s => activate_in(mut s, app) } }
+    fn quit(pid: i32) { state.with_mutex { mut s => quit_in(mut s, pid) } }
     fn permit(allowed: bool) { state.with_mutex { mut s => s.allowed = allowed } }
     fn interrupt() { state.with_mutex { mut s => if s.bindings is .Some(_) { s.events.push(.HotkeysRestarted) } } }
     fn ready(fd: i32) { state.with_mutex { mut s => if s.watched.contains(fd) { s.events.push(.Ready(fd)) } } }

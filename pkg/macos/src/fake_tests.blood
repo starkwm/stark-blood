@@ -7,12 +7,17 @@ fn bound(id: u64, key: u16, delivery: macos.hotkeys.Delivery) -> macos.hotkeys.B
     macos.hotkeys.Binding { id, chord: chord(key, 0), delivery }
 }
 
-/// The ids of every waiting hotkey, timer and descriptor event, in order.
+fn app(pid: i32, name: str) -> macos.apps.App { macos.apps.App { pid, name: name.clone() } }
+
+/// Every waiting event, in order.
 fn drain(l: macos.loop.Loop) -> Vec<str> needs { macos.loop.MainLoop } fails { macos.loop.Error } {
     let seen: Vec<str> = []
     while macos.loop.MainLoop.next(l, .Some(0))? is .Some(event) {
         match event {
             .Hotkey(hit) => seen.push("key ${hit.id}")
+            .App(.Launched(a)) => seen.push("launched ${a.name}")
+            .App(.Activated(a)) => seen.push("activated ${a.name}")
+            .App(.Quit(a)) => seen.push("quit ${a.name}")
             .HotkeysRestarted => seen.push("restarted")
             .Ready(fd) => seen.push("ready ${fd}")
             .Timer(id) => seen.push("timer ${id}")
@@ -34,7 +39,7 @@ test "bindings swallow, forward, and give way to ignored applications" {
         assert Control.press(chord(1, 0)) == .Forward
         assert Control.press(chord(40, macos.keys.LCMD)) == .Swallow
         assert Control.press(chord(40, 0)) == .Forward
-        Control.focus("Terminal")
+        Control.activate(app(1, "Terminal"))
         assert Control.press(chord(0, 0)) == .Forward
         assert drain(l)? == ["key 1", "key 2", "key 3"]
     }
@@ -98,6 +103,26 @@ test "unwatching drops waiting events, and other sources keep their order" {
         Control.interrupt()
         macos.loop.MainLoop.unwatch(l, 6)
         assert drain(l)? == ["ready 5", "key 1", "restarted"]
+    }
+}
+
+test "app changes share the loop with hotkeys while observed" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        Control.activate(app(1, "Finder"))
+        macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [bound(1, 0, .Swallow)] })?
+        macos.apps.Apps.observe(l)?
+        Control.activate(app(2, "Mail"))
+        assert Control.press(chord(0, 0)) == .Swallow
+        Control.activate(app(1, "Finder"))
+        Control.quit(2)
+        assert drain(l)? == ["activated Mail", "launched Mail", "key 1", "activated Finder", "quit Mail"]
+        assert macos.apps.Apps.running() == [app(1, "Finder")]
+        assert macos.apps.Apps.frontmost() == .Some(app(1, "Finder"))
+        macos.apps.Apps.unobserve(l)
+        Control.quit(1)
+        assert drain(l)?.is_empty()
     }
 }
 

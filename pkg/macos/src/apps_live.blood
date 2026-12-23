@@ -1,0 +1,121 @@
+/// The live applications layer. An Objective-C class made at runtime receives the notifications, and
+/// its one method queues the `NSRunningApplication`, which `describe` reads when `next` returns it.
+namespace macos.apps
+
+const LAUNCHED: u64 = 0
+const ACTIVATED: u64 = 1
+const QUIT: u64 = 2
+
+/// Copies an `NSRunningApplication`.
+fn describe(app: u64) -> App needs { macos.system.Mac } {
+    let policy = macos.system.Mac.send(app, macos.system.Mac.selector(c"activationPolicy"))
+    App {
+        pid: macos.system.Mac.send_i32(app, macos.system.Mac.selector(c"processIdentifier"))
+        name: macos.system.text_of(macos.system.Mac.send(app, macos.system.Mac.selector(c"localizedName"))) ?? ""
+        bundle_id: macos.system.text_of(macos.system.Mac.send(app, macos.system.Mac.selector(c"bundleIdentifier")))
+        kind: if policy == 0 { .Regular } else if policy == 1 { .Accessory } else { .Background }
+    }
+}
+
+priv fn workspace() -> u64 needs { macos.system.Mac } {
+    macos.system.Mac.send(macos.system.Mac.class(c"NSWorkspace"), macos.system.Mac.selector(c"sharedWorkspace"))
+}
+
+priv fn center() -> u64 needs { macos.system.Mac } {
+    macos.system.Mac.send(workspace(), macos.system.Mac.selector(c"notificationCenter"))
+}
+
+/// Queues `app` for the loop, which releases it.
+fn report(state: u64, change: u64, app: u64) needs { macos.system.Mac } {
+    macos.loop.enqueue(state, macos.loop.APP, change, macos.system.Mac.retain(app), 0)
+}
+
+/// `-[StarkMacosAppObserver changed:]`. The observer's extra bytes hold the loop's state.
+@c_fn("stark_macos_app_changed")
+priv fn on_change(observer: u64, _selector: u64, notification: u64) needs { macos.system.Mac } {
+    let state = macos.system.word(macos.system.Mac.object_extra(observer), 0)
+    let info = macos.system.Mac.send(notification, macos.system.Mac.selector(c"userInfo"))
+    let key = macos.system.ns_string(c"NSWorkspaceApplicationKey")
+    let app = macos.system.Mac.send_word(info, macos.system.Mac.selector(c"objectForKey:"), key)
+    if app == 0 { return }
+    let name = macos.system.Mac.send(notification, macos.system.Mac.selector(c"name"))
+    let change = if macos.system.same_string(name, macos.system.ns_string(c"NSWorkspaceDidLaunchApplicationNotification")) { LAUNCHED }
+        else if macos.system.same_string(name, macos.system.ns_string(c"NSWorkspaceDidActivateApplicationNotification")) { ACTIVATED }
+        else { QUIT }
+    report(state, change, app)
+}
+
+/// The observer class, made on first use. 0 when the runtime refuses.
+priv fn observer_class() -> u64 needs { macos.system.Mac } {
+    let existing = macos.system.Mac.class(c"StarkMacosAppObserver")
+    if existing != 0 { return existing }
+    let class = macos.system.Mac.class_new(macos.system.Mac.class(c"NSObject"), c"StarkMacosAppObserver", 0)
+    if class == 0 { return 0 }
+    let _ = macos.system.Mac.class_method(class, macos.system.Mac.selector(c"changed:"), macos.system.Mac.app_changed_callback(), c"v@:@")
+    macos.system.Mac.class_register(class)
+    class
+}
+
+fn start(state: u64) -> bool needs { macos.system.Mac } {
+    if macos.system.word(state, macos.loop.APP_OBSERVER) != 0 { return true }
+    let class = observer_class()
+    if class == 0 { return false }
+    let observer = macos.system.Mac.class_instance(class, 8)
+    if observer == 0 { return false }
+    macos.system.set_word(macos.system.Mac.object_extra(observer), 0, state)
+    macos.system.set_word(state, macos.loop.APP_OBSERVER, observer)
+    let add = macos.system.Mac.selector(c"addObserver:selector:name:object:")
+    let action = macos.system.Mac.selector(c"changed:")
+    macos.system.Mac.send_observer(center(), add, observer, action, macos.system.ns_string(c"NSWorkspaceDidLaunchApplicationNotification"), 0)
+    macos.system.Mac.send_observer(center(), add, observer, action, macos.system.ns_string(c"NSWorkspaceDidActivateApplicationNotification"), 0)
+    macos.system.Mac.send_observer(center(), add, observer, action, macos.system.ns_string(c"NSWorkspaceDidTerminateApplicationNotification"), 0)
+    true
+}
+
+/// Removes the observer, if there is one.
+fn stop(state: u64) needs { macos.system.Mac } {
+    let observer = macos.system.word(state, macos.loop.APP_OBSERVER)
+    if observer == 0 { return }
+    let _ = macos.system.Mac.send_word(center(), macos.system.Mac.selector(c"removeObserver:"), observer)
+    macos.system.Mac.release(observer)
+    macos.system.set_word(state, macos.loop.APP_OBSERVER, 0)
+}
+
+fn list_running() -> Vec<App> needs { macos.system.Mac } {
+    let list = macos.system.Mac.send(workspace(), macos.system.Mac.selector(c"runningApplications"))
+    let at = macos.system.Mac.selector(c"objectAtIndex:")
+    let apps: Vec<App> = []
+    for i in 0..macos.system.Mac.send(list, macos.system.Mac.selector(c"count")) {
+        apps.push(describe(macos.system.Mac.send_word(list, at, i)))
+    }
+    apps
+}
+
+fn find_frontmost() -> Option<App> needs { macos.system.Mac } {
+    let app = macos.system.Mac.send(workspace(), macos.system.Mac.selector(c"frontmostApplication"))
+    if app == 0 { return .None }
+    .Some(describe(app))
+}
+
+pub layer Apps.Live: Apps needs { macos.system.Mac } {
+    fn running() -> Vec<App> {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        list_running()
+    }
+    fn frontmost() -> Option<App> {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        find_frontmost()
+    }
+    fn observe(l: macos.loop.Loop) fails { Error } {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        if !start(l.id) { fail Error {} }
+    }
+    fn unobserve(l: macos.loop.Loop) {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        stop(l.id)
+    }
+}
