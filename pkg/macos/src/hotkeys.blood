@@ -1,10 +1,10 @@
 /// Global hotkeys on a keyboard event tap.
 ///
 /// macOS needs an answer inside the tap callback, so bindings are data rather than closures: the
-/// callback matches them, passes or drops the key, and queues a `Hit` for `HotKeys.next`.
+/// callback matches them, passes or drops the key, and queues a `Hit` for `MainLoop.next`.
 ///
-/// The tap shares the main run loop, which only runs inside `next`. While a program is busy between
-/// calls, every key press on the Mac waits for it, so hand slow work to another thread or process.
+/// The tap only runs inside `next`. While a program is busy between calls, every key press on the
+/// Mac waits for it, so hand slow work to another thread or process.
 namespace macos.hotkeys
 
 /// A virtual key code and the modifiers held with it.
@@ -35,38 +35,19 @@ pub struct Bindings {
 pub struct Hit { pub id: u64, pub chord: Chord }
 
 @derive(Copy, Eq, Show)
-pub enum Event {
-    Pressed(Hit)
-    /// macOS turned the tap off and it was turned back on. Keys may have been missed.
-    Restarted
-    /// A watched descriptor is readable. This repeats until it has been read.
-    Ready(i32)
-}
-
-@derive(Copy, Eq, Show)
 pub enum Error {
     /// The process lacks Accessibility permission.
     NotPermitted
-    /// `open` and `next` only work on the main thread.
-    NotMainThread
     TapFailed
-    WatchFailed
 }
-
-/// An open tap. It must be closed.
-pub linear struct Tap { priv id: u64 }
 
 pub service HotKeys {
     /// Whether this process has Accessibility permission. Never prompts.
     fn permitted() -> bool
-    fn open(move bindings: Bindings) -> Tap fails { Error }
-    /// Swaps every binding at once; no key press sees a mix of old and new.
-    fn replace(tap: Tap, move bindings: Bindings)
-    /// Also wakes `next` when `fd` is readable. Keep `fd` open until the tap is closed.
-    fn watch(tap: Tap, fd: i32) fails { Error }
-    /// Waits for the next event. `.None` waits forever; a timeout of 0 polls.
-    fn next(tap: Tap, timeout_ns: Option<u64>) -> Option<Event> fails { Error }
-    fn close(move tap: Tap)
+    /// Starts listening, or swaps every binding at once if already listening.
+    fn bind(l: macos.loop.Loop, move bindings: Bindings) fails { Error }
+    /// Stops listening. Hits that are already waiting still arrive.
+    fn unbind(l: macos.loop.Loop)
 }
 
 /// Whether pressing `pressed` satisfies the binding `wanted`.

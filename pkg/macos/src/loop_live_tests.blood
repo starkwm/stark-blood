@@ -1,0 +1,81 @@
+/// Tests the live run loop with real descriptors and timers.
+namespace macos.loop
+
+const SECOND: u64 = 1_000_000_000
+
+@repr(C) @derive(Copy)
+struct Ends { reader: i32 = -1, writer: i32 = -1 }
+
+extern service Pipe {
+    fn pipe(mut ends: Ends) -> i32 = "pipe"
+    fn write(fd: i32, text: std.ffi.CStr, length: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+test "a watched descriptor wakes the loop until it is read or unwatched" {
+    provide { macos.system.Mac, Pipe } {
+        let ends = Ends {}
+        assert Pipe.pipe(mut ends) == 0
+        let state = state_new()
+        assert watch_fd(state, ends.reader)
+        assert wait(state, .Some(1_000_000))? is .None
+        assert Pipe.write(ends.writer, c"x", 1) == 1
+        assert wait(state, .Some(5 * SECOND))? == .Some(.Ready(ends.reader))
+        assert wait(state, .Some(5 * SECOND))? == .Some(.Ready(ends.reader))
+        unwatch_fd(state, ends.reader)
+        assert wait(state, .Some(20_000_000))? is .None
+        state_free(state)
+        assert Pipe.close(ends.reader) == 0 && Pipe.close(ends.writer) == 0
+    }
+}
+
+test "a bad descriptor cannot be watched" {
+    provide { macos.system.Mac } {
+        let state = state_new()
+        defer state_free(state)
+        assert !watch_fd(state, -1)
+    }
+}
+
+test "timers fire in due order, and wait forever only when something can arrive" {
+    provide { macos.system.Mac } {
+        let state = state_new()
+        defer state_free(state)
+        let started = macos.system.uptime_ns()
+        start_timer(state, 1, 60_000_000)
+        start_timer(state, 2, 20_000_000)
+        start_timer(state, 3, 40_000_000)
+        start_timer(state, 3, 80_000_000)
+        start_timer(state, 4, 10_000_000)
+        cancel_timer(state, 4)
+        assert wait(state, .None)? == .Some(.Timer(2))
+        assert wait(state, .None)? == .Some(.Timer(1))
+        assert wait(state, .None)? == .Some(.Timer(3))
+        assert macos.system.uptime_ns() - started >= 80_000_000
+    }
+}
+
+test "a timeout ends the wait before a later timer" {
+    provide { macos.system.Mac } {
+        let state = state_new()
+        defer state_free(state)
+        start_timer(state, 1, 10 * SECOND)
+        assert wait(state, .Some(10_000_000))? is .None
+    }
+}
+
+test "cancelling or unwatching drops only its own queued events" {
+    provide { macos.system.Mac } {
+        let state = state_new()
+        defer state_free(state)
+        start_timer(state, 1, 0)
+        start_timer(state, 2, 0)
+        start_timer(state, 3, 0)
+        assert wait(state, .Some(0))? == .Some(.Timer(1))
+        cancel_timer(state, 3)
+        enqueue(state, RESTARTED, 0, 0, 0)
+        assert take(state) == .Some(.Timer(2))
+        assert take(state) == .Some(.HotkeysRestarted)
+        assert take(state) is .None
+    }
+}
