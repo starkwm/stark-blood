@@ -17,15 +17,16 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 
 | Package | Contents |
 | --- | --- |
-| [`macos`](docs/index.md) | Global hotkeys, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
+| [`macos`](docs/index.md) | Global hotkeys, key names, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
 
 ## Installation
 
-Add the package, allowing its C calls and the three callbacks macOS makes:
+Add the package, allowing its C calls and the four callbacks macOS makes:
 
 ```sh
 blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.2.0 \
   --allow-ffi --allow-callback stark_macos_app_changed \
+  --allow-callback stark_macos_layout_changed \
   --allow-callback stark_macos_ready --allow-callback stark_macos_tap
 blood pkg lock
 ```
@@ -39,22 +40,19 @@ This hides Control-Command-K from other applications, and prints each press and 
 ```rust
 namespace demo
 
-pub fn main() -> () fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error } {
+pub fn main() -> () fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error, macos.keyboard.Error, macos.keyboard.NameError } {
     provide { std.sys.Host, macos.Live } { listen()? }
 }
 
-fn shortcut() -> macos.hotkeys.Chord {
-    macos.hotkeys.Chord { key: 40, modifiers: macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.CMD } }
+fn bindings(shortcut: macos.hotkeys.Chord) -> macos.hotkeys.Bindings {
+    macos.hotkeys.Bindings { items: [macos.hotkeys.Binding { id: 1, chord: shortcut }] }
 }
 
-fn bindings() -> macos.hotkeys.Bindings {
-    macos.hotkeys.Bindings { items: [macos.hotkeys.Binding { id: 1, chord: shortcut() }] }
-}
-
-fn listen() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error } {
+fn listen() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, macos.keyboard.Keyboard, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error, macos.keyboard.Error, macos.keyboard.NameError } {
     let l = macos.loop.MainLoop.open()?
     defer macos.loop.MainLoop.close(move l)
-    macos.hotkeys.HotKeys.bind(l, bindings())?
+    let shortcut = macos.keyboard.Keyboard.layout()?.chord("ctrl+cmd+k")?
+    macos.hotkeys.HotKeys.bind(l, bindings(shortcut))?
     macos.apps.Apps.observe(l)?
     while macos.loop.MainLoop.next(l, .None)? is .Some(event) {
         std.sys.Stdio.eprintln("${event}")
@@ -76,9 +74,10 @@ test "the shortcut is hidden from other applications" {
     provide { macos.fake.Mac } {
         let l = macos.loop.MainLoop.open()?
         defer macos.loop.MainLoop.close(move l)
-        macos.hotkeys.HotKeys.bind(l, bindings())?
-        assert macos.fake.Control.press(shortcut()) == .Swallow
-        assert macos.loop.MainLoop.next(l, .None)? == .Some(.Hotkey(macos.hotkeys.Hit { id: 1, chord: shortcut() }))
+        let shortcut = macos.keyboard.Keyboard.layout()?.chord("ctrl+cmd+k")?
+        macos.hotkeys.HotKeys.bind(l, bindings(shortcut))?
+        assert macos.fake.Control.press(shortcut) == .Swallow
+        assert macos.loop.MainLoop.next(l, .None)? == .Some(.Hotkey(macos.hotkeys.Hit { id: 1, chord: shortcut }))
     }
 }
 ```
@@ -89,6 +88,7 @@ Browse the [documentation index](docs/index.md):
 
 - [Main loop](docs/loop.md): events, timers, watching descriptors, and errors.
 - [Hotkeys](docs/hotkeys.md): bindings, permission, and limits.
+- [Key names](docs/keyboard.md): naming keys and following the keyboard layout.
 - [Applications](docs/apps.md): running applications and their changes.
 - [Testing](docs/testing.md): the fake Mac.
 
