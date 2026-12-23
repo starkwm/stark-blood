@@ -14,6 +14,8 @@ pub service Control {
     fn interrupt()
     /// Makes a watched descriptor readable once. Ignored unless it is watched.
     fn ready(fd: i32)
+    /// Switches the keyboard layout. It starts as `us_layout`.
+    fn set_layout(move layout: macos.keyboard.Layout)
     /// Moves time forward and fires the timers that are due.
     fn advance(ns: u64)
 }
@@ -32,6 +34,19 @@ priv struct State {
     watched: Vec<i32> = []
     timers: Vec<Timer> = []
     now: u64 = 0
+    layout: macos.keyboard.Layout = us_layout()
+}
+
+/// The character each key types on a US layout, in key code order. Spaces are other keys.
+priv const US: str = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `"
+
+/// The US layout.
+pub fn us_layout() -> macos.keyboard.Layout {
+    let keys: Vec<macos.keyboard.Typed> = []
+    for i in 0..US.len() {
+        if US.byte(i) != ' ' { keys.push(macos.keyboard.Typed { key: i.to_u16(), text: US[i..i + 1].clone() }) }
+    }
+    macos.keyboard.Layout.new(move keys)
 }
 
 /// Closing the loop stops its sources and leaves the rest of the Mac alone.
@@ -108,7 +123,7 @@ priv fn advance_in(mut s: State, ns: u64) {
     }
 }
 
-pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, Control {
+pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, macos.keyboard.Keyboard, Control {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
     fn open() -> macos.loop.Loop fails { macos.loop.Error } {
         if state.with_mutex({ mut s => std.mem.replace(mut s.is_open, true) }) { fail .AlreadyOpen }
@@ -160,6 +175,8 @@ pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, Cont
         let _ = l.id
         state.with_mutex { mut s => s.observing = false }
     }
+    fn layout() -> macos.keyboard.Layout { state.with_mutex { mut s => s.layout.clone() } }
+    fn set_layout(move layout: macos.keyboard.Layout) { state.with_mutex { mut s => s.layout = move layout } }
     fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery { state.with_mutex { mut s => press_in(mut s, chord) } }
     fn activate(app: macos.apps.App) { state.with_mutex { mut s => activate_in(mut s, app) } }
     fn quit(pid: i32) { state.with_mutex { mut s => quit_in(mut s, pid) } }
