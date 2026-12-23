@@ -1,3 +1,7 @@
+<p align="center">
+    <img src="docs/stark-blood-banner.png" alt="stark-blood" width="600">
+</p>
+
 # stark-blood
 
 Blood libraries for macOS system services.
