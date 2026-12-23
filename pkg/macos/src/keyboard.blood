@@ -1,0 +1,137 @@
+/// Key names, and the characters the keyboard layout puts on each key.
+namespace macos.keyboard
+
+/// The characters of one keyboard layout, read at one moment.
+@derive(Eq, Show)
+pub struct Layout { priv keys: Vec<Typed> }
+
+/// A key and what it types with no modifiers held, in lowercase.
+@derive(Eq, Show)
+pub struct Typed { pub key: u16, pub text: str }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// macOS only answers on the main thread.
+    NotMainThread
+    /// macOS offered no layout data.
+    NoLayout
+}
+
+@derive(Eq, Show)
+pub enum NameError {
+    /// Nothing names a key, as in `cmd+`.
+    MissingKey
+    UnknownModifier(str)
+    /// Neither a named key nor a character this layout types without modifiers.
+    UnknownKey(str)
+}
+
+pub service Keyboard {
+    /// The current layout, or the last one that types ASCII when the current one does not.
+    fn layout() -> Layout fails { Error }
+}
+
+/// When several keys type the same text, the first one is used.
+pub fn Layout.new(move keys: Vec<Typed>) -> Layout { Layout { keys: move keys } }
+
+/// The key called `name`: a named key such as `return`, or a character on this layout.
+pub fn Layout.key(layout: Layout, name: str) -> Option<u16> {
+    if named(name) is .Some(key) { return .Some(key) }
+    for k in layout.keys { if k.text == name { return .Some(k.key) } }
+    .None
+}
+
+/// The name of `key`, which `Layout.key` turns back into a key that types the same.
+pub fn Layout.name(layout: Layout, key: u16) -> Option<str> {
+    for n in NAMED { if n.key == key { return .Some(n.name.clone()) } }
+    for k in layout.keys { if k.key == key { return .Some(k.text.clone()) } }
+    .None
+}
+
+/// Reads a chord such as `cmd+shift+k`: any modifiers, then one key. The key itself can be `+`, as in
+/// `cmd++`, on a layout that types it without shift.
+pub fn Layout.chord(layout: Layout, text: str) -> macos.hotkeys.Chord fails { NameError } {
+    let parts = text.split("+")
+    let last = parts.len() - 1
+    let name = parts[last].trim().clone()
+    if name.is_empty() {
+        // A `+` key leaves two empty parts at the end.
+        if last == 0 || !parts[last - 1].trim().is_empty() { fail .MissingKey }
+        last -= 1
+        name = "+"
+    }
+    let bits: u32 = 0
+    for i in 0..last {
+        let word = parts[i].trim()
+        let .Some(m) = modifier(word) else { fail .UnknownModifier(word.clone()) }
+        bits = bits | m.bits
+    }
+    let .Some(key) = layout.key(name) else { fail .UnknownKey(name.clone()) }
+    if sends_fn(key) { bits = bits | macos.keys.FN }
+    macos.hotkeys.Chord { key, modifiers: macos.keys.Modifiers { bits } }
+}
+
+/// Writes a chord the way `Layout.chord` reads it. Unknown keys are written as `key 200`.
+pub fn Layout.describe(layout: Layout, chord: macos.hotkeys.Chord) -> str {
+    let words: Vec<str> = []
+    for m in MODIFIERS {
+        let implied = m.bits == macos.keys.FN && sends_fn(chord.key)
+        if chord.modifiers.has(m.bits) && !implied { words.push(m.name.clone()) }
+    }
+    words.push(layout.name(chord.key) ?? "key ${chord.key}")
+    std.text.join(words, "+")
+}
+
+/// Whether macOS reports fn as held whenever `key` is pressed, as it does for arrows and F-keys.
+/// `Layout.chord` adds it. Chords built by hand must include `macos.keys.FN` for these keys.
+pub fn sends_fn(key: u16) -> bool {
+    for n in NAMED { if n.key == key { return n.sends_fn } }
+    false
+}
+
+/// The modifiers called `name`, such as `cmd`, `lcmd` (left only) or `hyper`.
+pub fn modifier(name: str) -> Option<macos.keys.Modifiers> {
+    let bits: u32 = match name {
+        "opt" => macos.keys.ALT
+        "lopt" => macos.keys.LALT
+        "ropt" => macos.keys.RALT
+        "meh" => macos.keys.ALT | macos.keys.CTRL | macos.keys.SHIFT
+        "hyper" => macos.keys.ALT | macos.keys.CTRL | macos.keys.SHIFT | macos.keys.CMD
+        _ => 0
+    }
+    if bits != 0 { return .Some(macos.keys.Modifiers { bits }) }
+    for m in MODIFIERS { if m.name == name { return .Some(macos.keys.Modifiers { bits: m.bits }) } }
+    .None
+}
+
+/// The key called `name` on every layout.
+pub fn named(name: str) -> Option<u16> {
+    for n in NAMED { if n.name == name { return .Some(n.key) } }
+    .None
+}
+
+priv struct Modifier { name: str, bits: u32 }
+
+priv const MODIFIERS: [Modifier; 13] = [
+    Modifier { name: "ctrl", bits: macos.keys.CTRL }, Modifier { name: "lctrl", bits: macos.keys.LCTRL }, Modifier { name: "rctrl", bits: macos.keys.RCTRL },
+    Modifier { name: "alt", bits: macos.keys.ALT }, Modifier { name: "lalt", bits: macos.keys.LALT }, Modifier { name: "ralt", bits: macos.keys.RALT },
+    Modifier { name: "shift", bits: macos.keys.SHIFT }, Modifier { name: "lshift", bits: macos.keys.LSHIFT }, Modifier { name: "rshift", bits: macos.keys.RSHIFT },
+    Modifier { name: "cmd", bits: macos.keys.CMD }, Modifier { name: "lcmd", bits: macos.keys.LCMD }, Modifier { name: "rcmd", bits: macos.keys.RCMD },
+    Modifier { name: "fn", bits: macos.keys.FN },
+]
+
+priv struct Named { name: str, key: u16, sends_fn: bool = true }
+
+priv const NAMED: [Named; 35] = [
+    Named { name: "return", key: 0x24, sends_fn: false }, Named { name: "tab", key: 0x30, sends_fn: false },
+    Named { name: "space", key: 0x31, sends_fn: false }, Named { name: "backspace", key: 0x33, sends_fn: false },
+    Named { name: "escape", key: 0x35, sends_fn: false },
+    Named { name: "delete", key: 0x75 }, Named { name: "insert", key: 0x72 },
+    Named { name: "home", key: 0x73 }, Named { name: "end", key: 0x77 }, Named { name: "pageup", key: 0x74 }, Named { name: "pagedown", key: 0x79 },
+    Named { name: "left", key: 0x7B }, Named { name: "right", key: 0x7C }, Named { name: "down", key: 0x7D }, Named { name: "up", key: 0x7E },
+    Named { name: "f1", key: 0x7A }, Named { name: "f2", key: 0x78 }, Named { name: "f3", key: 0x63 }, Named { name: "f4", key: 0x76 },
+    Named { name: "f5", key: 0x60 }, Named { name: "f6", key: 0x61 }, Named { name: "f7", key: 0x62 }, Named { name: "f8", key: 0x64 },
+    Named { name: "f9", key: 0x65 }, Named { name: "f10", key: 0x6D }, Named { name: "f11", key: 0x67 }, Named { name: "f12", key: 0x6F },
+    Named { name: "f13", key: 0x69 }, Named { name: "f14", key: 0x6B }, Named { name: "f15", key: 0x71 }, Named { name: "f16", key: 0x6A },
+    Named { name: "f17", key: 0x40 }, Named { name: "f18", key: 0x4F }, Named { name: "f19", key: 0x50 }, Named { name: "f20", key: 0x5A },
+]

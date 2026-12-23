@@ -1,0 +1,42 @@
+/// Tests of names on made-up layouts.
+namespace macos.keyboard
+
+fn layout(k_key: u16) -> Layout { Layout.new([Typed { key: k_key, text: "k" }, Typed { key: 0x1B, text: "-" }]) }
+
+test "a character follows the layout, a named key does not" {
+    let us = layout(40)
+    let dvorak = layout(9)
+    assert us.chord("cmd+k")?.key == 40
+    assert dvorak.chord("cmd+k")?.key == 9
+    assert us.chord("cmd+return")? == dvorak.chord("cmd+return")?
+    assert us.chord("cmd + -")?.key == 0x1B
+}
+
+test "keys that report fn include it, and descriptions leave it out" {
+    let l = layout(40)
+    assert l.chord("cmd+left")?.modifiers == macos.keys.Modifiers { bits: macos.keys.CMD | macos.keys.FN }
+    assert l.describe(l.chord("cmd+left")?) == "cmd+left"
+    assert l.describe(l.chord("fn+k")?) == "fn+k"
+    assert l.describe(l.chord("shift+cmd+opt+k")?) == "alt+shift+cmd+k"
+}
+
+fn refusal(text: str) -> Option<NameError> {
+    try { let _ = layout(40).chord(text)?; Option<NameError>.None } catch { e => Option.Some(e) }
+}
+
+test "mistakes name the word that is wrong" {
+    assert refusal("cmd+") == .Some(.MissingKey)
+    assert refusal("") == .Some(.MissingKey)
+    assert refusal("command+k") == .Some(.UnknownModifier("command"))
+    assert refusal("cmd+é") == .Some(.UnknownKey("é"))
+    assert refusal("cmd++") == .Some(.UnknownKey("+"))
+    assert refusal("cmd+k") == .None
+}
+
+test "a layout can type plus without shift" {
+    let german = Layout.new([Typed { key: 0x1E, text: "+" }])
+    let chord = german.chord("cmd + +")?
+    assert chord == german.chord("cmd++")? && chord.key == 0x1E
+    assert german.describe(chord) == "cmd++"
+    assert german.chord("+")? == macos.hotkeys.Chord { key: 0x1E, modifiers: macos.keys.Modifiers { bits: 0 } }
+}

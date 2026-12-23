@@ -1,0 +1,57 @@
+/// Reads the characters of the current layout through Text Input Sources and `UCKeyTranslate`.
+namespace macos.keyboard
+
+priv const ACTION_DISPLAY: u16 = 3
+/// `kUCKeyTranslateNoDeadKeysMask`: a key that starts an accent types the accent itself.
+priv const NO_DEAD_KEYS: u32 = 1
+/// UTF-16 units one key can type.
+priv const CAPACITY: u64 = 256
+
+/// The keys whose characters depend on the layout: letters, digits, then punctuation and the extra
+/// ISO key.
+priv const LAYOUT_KEYS: [u16; 48] = [
+    0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E,
+    0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06,
+    0x1D, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19,
+    0x32, 0x18, 0x1B, 0x1E, 0x21, 0x27, 0x29, 0x2A, 0x2B, 0x2C, 0x2F, 0x0A,
+]
+
+fn read_layout() -> Option<Layout> needs { macos.system.Mac } {
+    let source = macos.system.Mac.input_source()
+    if source == 0 { return .None }
+    defer macos.system.Mac.release(source)
+    let property: u64 = 0
+    let _ = macos.system.Mac.load_symbol(mut property, macos.system.Mac.layout_property_symbol(), 8)
+    let data = macos.system.Mac.input_property(source, property)
+    if data == 0 { return .None }
+    let at = macos.system.Mac.data_bytes(data)
+    if at == 0 { return .None }
+
+    let text = macos.system.words(CAPACITY / 4)
+    defer macos.system.Mac.free(text)
+    let keyboard = macos.system.Mac.keyboard_type().to_u32()
+    let keys: Vec<Typed> = []
+    for key in LAYOUT_KEYS {
+        let dead_keys: u32 = 0
+        let length: u64 = 0
+        let status = macos.system.Mac.key_translate(at, key, ACTION_DISPLAY, 0, keyboard, NO_DEAD_KEYS, mut dead_keys, CAPACITY, mut length, text)
+        if status == 0 && length > 0 { keys.push(Typed { key, text: lowercase(macos.system.utf16_text(text, length)) }) }
+    }
+    if keys.is_empty() { .None } else { .Some(Layout.new(move keys)) }
+}
+
+priv fn lowercase(text: str) -> str {
+    let lower: str = ""
+    for c in text.chars() { std.text.push_char(mut lower, std.text.lower_char(std.text.Char(c))) }
+    lower
+}
+
+pub layer Keyboard.Live: Keyboard needs { macos.system.Mac } {
+    fn layout() -> Layout fails { Error } {
+        if macos.system.Mac.is_main_thread() == 0 { fail .NotMainThread }
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        let .Some(layout) = read_layout() else { fail .NoLayout }
+        layout
+    }
+}

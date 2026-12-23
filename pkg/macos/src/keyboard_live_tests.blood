@@ -1,0 +1,14 @@
+/// Tests the live layout against whichever keyboard this Mac uses.
+namespace macos.keyboard
+
+test "the current layout types letters, and its names find keys that type the same" {
+    provide { macos.system.Mac } {
+        let .Some(layout) = read_layout() else { assert false; return }
+        assert layout.key("a").is_some() && layout.key("z").is_some()
+        for k in layout.keys {
+            let name = layout.name(k.key) ?? ""
+            let found = layout.key(name) ?? 0xFFFF
+            assert layout.name(found) == .Some(name.clone())
+        }
+    }
+}

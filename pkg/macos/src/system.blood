@@ -1,4 +1,4 @@
-/// The C, CoreFoundation, CoreGraphics and Objective-C calls behind the live layers. Handles C owns
+/// The C, CoreFoundation, CoreGraphics, Carbon and Objective-C calls behind the live layers. Handles C owns
 /// are plain addresses here.
 namespace macos.system
 
@@ -54,6 +54,14 @@ pub shareable extern service Mac {
     fn event_field(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField"
     fn event_create_key(source: u64, key: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
 
+    fn input_source() -> u64 = "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"
+    fn input_property(source: u64, key: u64) -> u64 = "TISGetInputSourceProperty"
+    @c_symbol("kTISPropertyUnicodeKeyLayoutData")
+    fn layout_property_symbol() -> std.ffi.Ptr<u64>
+    fn data_bytes(data: u64) -> u64 = "CFDataGetBytePtr"
+    fn keyboard_type() -> u8 = "LMGetKbdType"
+    fn key_translate(layout: u64, key: u16, action: u16, modifiers: u32, keyboard: u32, options: u32, mut dead_keys: u32, capacity: u64, mut length: u64, text: u64) -> i32 = "UCKeyTranslate"
+
     fn class(name: std.ffi.CStr) -> u64 = "objc_getClass"
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send(object: u64, selector: u64) -> u64 = "objc_msgSend"
@@ -106,6 +114,19 @@ pub fn text_of(string: u64) -> Option<str> needs { Mac } {
         bytes.push(byte)
     }
     .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Copies `length` UTF-16 units of C memory, replacing any that are invalid.
+pub fn utf16_text(address: u64, length: u64) -> str needs { Mac } {
+    let units: Vec<u16> = []
+    for i in 0..length {
+        let low: u8 = 0
+        let high: u8 = 0
+        let _ = Mac.load_byte(mut low, address + i * 2, 1)
+        let _ = Mac.load_byte(mut high, address + i * 2 + 1, 1)
+        units.push(low.to_u16() | (high.to_u16() << 8))
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
 }
 
 /// Nanoseconds since boot, not counting sleep.

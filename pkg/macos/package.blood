@@ -7,6 +7,10 @@ Package {
         symbols: [
             "stark_macos_*",
             "AXIsProcessTrusted",
+            "LMGetKbdType",
+            "TIS*",
+            "UCKeyTranslate",
+            "kTIS*",
             "CF*",
             "CGEvent*",
             "kCFRunLoopDefaultMode",
@@ -26,6 +30,6 @@ Package {
             "pthread_main_np",
             "write",
         ]
-        macos: Link { frameworks: ["AppKit", "ApplicationServices", "CoreFoundation", "CoreGraphics"] }
+        macos: Link { frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreFoundation", "CoreGraphics"] }
     }
 }
