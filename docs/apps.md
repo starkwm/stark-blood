@@ -15,6 +15,8 @@
 
 An `App` has a `pid`, a localized `name`, an optional `bundle_id`, and a `kind`. Most entries from `running()` are background processes, so filter on `kind == .Regular` for the applications in the Dock.
 
+The [`listen` example](../examples/listen/src/main.blood) prints the running applications, then each change.
+
 ## Changes
 
 `Launched`, `Activated` and `Quit` each carry the `App`. macOS can report `Activated` before `Launched` for a new application, so do not rely on their order.
