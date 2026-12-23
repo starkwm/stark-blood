@@ -1,4 +1,4 @@
-/// Swallows Control-Option-Command-K and prints each press. Stops after 30 quiet seconds.
+/// Swallows Control-Option-Command-K and prints each press, with application switches. Stops after 30 quiet seconds.
 namespace listen
 
 priv const K: u16 = 40
@@ -14,6 +14,10 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("macOS refused the event tap.")
                 1
             }
+            macos.apps.Error { .. } => {
+                std.sys.Stdio.eprintln("Could not observe applications.")
+                1
+            }
             macos.loop.Error.NotMainThread | macos.loop.Error.AlreadyOpen | macos.loop.Error.WatchFailed | macos.loop.Error.LoopFailed => {
                 std.sys.Stdio.eprintln("The run loop failed.")
                 1
@@ -22,12 +26,13 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error } {
+priv fn run() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error } {
     let l = macos.loop.MainLoop.open()?
     defer macos.loop.MainLoop.close(move l)
     let modifiers = macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.ALT | macos.keys.CMD }
     let binding = macos.hotkeys.Binding { id: 1, chord: macos.hotkeys.Chord { key: K, modifiers } }
     macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [binding] })?
+    macos.apps.Apps.observe(l)?
     std.sys.Stdio.eprintln("Listening for Control-Option-Command-K.")
     while macos.loop.MainLoop.next(l, .Some(30_000_000_000))? is .Some(event) {
         std.sys.Stdio.eprintln("${event}")
