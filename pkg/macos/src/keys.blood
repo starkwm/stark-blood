@@ -4,6 +4,7 @@ namespace macos.keys
 @derive(Copy, Eq, Show)
 pub struct Modifiers { pub bits: u32 }
 
+// `L` and `R` names mean that side only. The others accept either side.
 pub const ALT: u32 = 1
 pub const LALT: u32 = 2
 pub const RALT: u32 = 4
@@ -18,6 +19,7 @@ pub const LCTRL: u32 = 1024
 pub const RCTRL: u32 = 2048
 pub const FN: u32 = 4096
 
+/// `kCGEventFlagMaskSecondaryFn`.
 priv const MASK_SECONDARY_FN: u64 = 0x800000
 
 /// One modifier that has a left and a right key: its bits here, then its `CGEventFlags` bits.
@@ -33,34 +35,7 @@ priv fn side(index: u64) -> Side {
     }
 }
 
-pub fn Modifiers.none() -> Modifiers { Modifiers { bits: 0 } }
-
 pub fn Modifiers.has(m: Modifiers, bit: u32) -> bool { m.bits & bit != 0 }
-
-pub fn Modifiers.with(m: Modifiers, other: Modifiers) -> Modifiers { Modifiers { bits: m.bits | other.bits } }
-
-/// The modifier a configuration calls `name`.
-pub fn Modifiers.named(name: str) -> Option<Modifiers> {
-    let bits: u32 = match name {
-        "alt" | "opt" => ALT
-        "lalt" | "lopt" => LALT
-        "ralt" | "ropt" => RALT
-        "cmd" => CMD
-        "lcmd" => LCMD
-        "rcmd" => RCMD
-        "ctrl" => CTRL
-        "lctrl" => LCTRL
-        "rctrl" => RCTRL
-        "shift" => SHIFT
-        "lshift" => LSHIFT
-        "rshift" => RSHIFT
-        "fn" => FN
-        "meh" => ALT | CTRL | SHIFT
-        "hyper" => ALT | CMD | CTRL | SHIFT
-        _ => 0
-    }
-    if bits == 0 { .None } else { .Some(Modifiers { bits }) }
-}
 
 /// The modifiers held in `flags`, a `CGEventFlags` word.
 pub fn Modifiers.from_event(flags: u64) -> Modifiers {
