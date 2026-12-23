@@ -5,9 +5,8 @@ extern service Process {
     fn getpid() -> i32 = "getpid"
 }
 
-fn this_app() -> u64 needs { macos.system.Mac, Process } {
-    let class = macos.system.Mac.class(c"NSRunningApplication")
-    macos.system.Mac.send_word(class, macos.system.Mac.selector(c"runningApplicationWithProcessIdentifier:"), Process.getpid().to_u64())
+fn this_app() -> u64 needs { macos.system.Mac } {
+    macos.system.Mac.send(macos.system.Mac.class(c"NSRunningApplication"), macos.system.Mac.selector(c"currentApplication"))
 }
 
 test "a queued change describes its application" {
