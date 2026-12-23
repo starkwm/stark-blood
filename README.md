@@ -29,7 +29,7 @@ blood pkg lock
 
 ### Listen for a hotkey
 
-This prints each press of Control-Command-F20 and hides it from other applications:
+This prints each press of Control-Command-K and hides it from other applications:
 
 ```rust
 namespace demo
@@ -46,7 +46,7 @@ pub fn main() -> u8 {
 }
 
 fn shortcut() -> macos.hotkeys.Chord {
-    macos.hotkeys.Chord { key: 90, modifiers: macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.CMD } }
+    macos.hotkeys.Chord { key: 40, modifiers: macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.CMD } }
 }
 
 fn listen() needs { macos.hotkeys.HotKeys, std.sys.Stdio } fails { macos.hotkeys.Error } {
@@ -96,7 +96,7 @@ make external
 
 The tests do not create an event tap or need Accessibility permission. `make external` builds the example in a separate project from the last commit, because some compiler rules only apply to external packages.
 
-To try a real event tap, run `make example`, then `./listen`, and press Control-Option-Command-F20.
+To try a real event tap, run `make example`, then `./listen`, and press Control-Option-Command-K.
 
 ## License
 
