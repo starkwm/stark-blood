@@ -11,7 +11,9 @@ priv const TIMERS: u64 = 3
 const HOTKEYS: u64 = 4
 /// Owned by `macos.apps`: its observer object, or 0.
 const APP_OBSERVER: u64 = 5
-priv const STATE_WORDS: u64 = 6
+/// Owned by `macos.keyboard`: 1 while the layout is observed.
+const LAYOUT_OBSERVED: u64 = 6
+priv const STATE_WORDS: u64 = 7
 
 // An event's words: next, kind, and three values that depend on the kind.
 const HOTKEY: u64 = 0
@@ -20,6 +22,7 @@ priv const READY: u64 = 2
 priv const TIMER: u64 = 3
 /// Its values are the change and a retained `NSRunningApplication`.
 const APP: u64 = 4
+const LAYOUT: u64 = 5
 
 priv const READ_CALLBACK: u64 = 1
 /// `kCFRunLoopRunFinished`: nothing is left to wait for.
@@ -32,6 +35,7 @@ fn state_new() -> u64 needs { macos.system.Mac } { macos.system.words(STATE_WORD
 fn state_free(state: u64) needs { macos.system.Mac } {
     macos.hotkeys.stop(state)
     macos.apps.stop(state)
+    macos.keyboard.stop(state)
     while macos.system.word(state, WATCHES) != 0 { drop_watch(state, macos.system.word(state, WATCHES), WATCHES, state) }
     let timer = macos.system.word(state, TIMERS)
     while timer != 0 {
@@ -79,13 +83,14 @@ fn take(state: u64) -> Option<Event> needs { macos.system.Mac } {
         if a == macos.apps.ACTIVATED { return .Some(.App(.Activated(move app))) }
         return .Some(.App(.Quit(move app)))
     }
+    if kind == LAYOUT { return .Some(.LayoutChanged) }
     if kind == READY { return .Some(.Ready(a.to_i32())) }
     if kind == TIMER { return .Some(.Timer(a)) }
     .Some(.HotkeysRestarted)
 }
 
 /// Removes queued events of `kind` whose first value is `a`.
-priv fn forget(state: u64, kind: u64, a: u64) needs { macos.system.Mac } {
+fn forget(state: u64, kind: u64, a: u64) needs { macos.system.Mac } {
     let before: u64 = 0
     let event = macos.system.word(state, EVENTS)
     while event != 0 {

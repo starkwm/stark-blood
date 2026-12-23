@@ -19,6 +19,7 @@ fn drain(l: macos.loop.Loop) -> Vec<str> needs { macos.loop.MainLoop } fails { m
             .App(.Activated(a)) => seen.push("activated ${a.name}")
             .App(.Quit(a)) => seen.push("quit ${a.name}")
             .HotkeysRestarted => seen.push("restarted")
+            .LayoutChanged => seen.push("layout")
             .Ready(fd) => seen.push("ready ${fd}")
             .Timer(id) => seen.push("timer ${id}")
         }
@@ -122,6 +123,26 @@ test "app changes share the loop with hotkeys while observed" {
         assert macos.apps.Apps.frontmost() == .Some(app(1, "Finder"))
         macos.apps.Apps.unobserve(l)
         Control.quit(1)
+        assert drain(l)?.is_empty()
+    }
+}
+
+test "a chord can follow the layout" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        let us = macos.keyboard.Keyboard.layout()?.chord("cmd+k")?
+        assert us == chord(40, macos.keys.CMD)
+        let dvorak = macos.keyboard.Layout.new([macos.keyboard.Typed { key: 9, text: "k" }])
+        Control.set_layout(dvorak.clone())
+        assert drain(l)?.is_empty()
+        macos.keyboard.Keyboard.observe_layout(l)
+        Control.set_layout(us_layout())
+        Control.set_layout(move dvorak)
+        assert drain(l)? == ["layout"]
+        assert macos.keyboard.Keyboard.layout()?.chord("cmd+k")? == chord(9, macos.keys.CMD)
+        macos.keyboard.Keyboard.unobserve_layout(l)
+        Control.set_layout(us_layout())
         assert drain(l)?.is_empty()
     }
 }

@@ -62,6 +62,14 @@ pub shareable extern service Mac {
     fn keyboard_type() -> u8 = "LMGetKbdType"
     fn key_translate(layout: u64, key: u16, action: u16, modifiers: u32, keyboard: u32, options: u32, mut dead_keys: u32, capacity: u64, mut length: u64, text: u64) -> i32 = "UCKeyTranslate"
 
+    fn distributed_center() -> u64 = "CFNotificationCenterGetDistributedCenter"
+    fn center_add(center: u64, observer: u64, callback: std.ffi.CFn<fn(u64, u64, u64, u64, u64)>, name: u64, object: u64, suspension: i64) = "CFNotificationCenterAddObserver"
+    fn center_remove(center: u64, observer: u64, name: u64, object: u64) = "CFNotificationCenterRemoveObserver"
+    @c_symbol("kTISNotifySelectedKeyboardInputSourceChanged")
+    fn layout_changed_symbol() -> std.ffi.Ptr<u64>
+    @c_symbol("stark_macos_layout_changed")
+    fn layout_changed_callback() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+
     fn class(name: std.ffi.CStr) -> u64 = "objc_getClass"
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send(object: u64, selector: u64) -> u64 = "objc_msgSend"

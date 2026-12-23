@@ -1,7 +1,8 @@
-/// Swallows Control-Option-Command-K and prints each press, with application switches. Stops after 30 quiet seconds.
+/// Swallows Control-Option-Command-K and prints each press, with application switches and layout
+/// changes. Stops after 30 quiet seconds.
 namespace listen
 
-priv const K: u16 = 40
+priv const SHORTCUT: str = "ctrl+opt+cmd+k"
 
 pub fn main() -> u8 {
     provide { std.sys.Host, macos.Live } {
@@ -18,6 +19,14 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("Could not observe applications.")
                 1
             }
+            macos.keyboard.Error.NotMainThread | macos.keyboard.Error.NoLayout => {
+                std.sys.Stdio.eprintln("Could not read the keyboard layout.")
+                1
+            }
+            macos.keyboard.NameError.MissingKey | macos.keyboard.NameError.UnknownModifier(_) | macos.keyboard.NameError.UnknownKey(_) => {
+                std.sys.Stdio.eprintln("This keyboard layout cannot type ${SHORTCUT}.")
+                1
+            }
             macos.loop.Error.NotMainThread | macos.loop.Error.AlreadyOpen | macos.loop.Error.WatchFailed | macos.loop.Error.LoopFailed => {
                 std.sys.Stdio.eprintln("The run loop failed.")
                 1
@@ -26,15 +35,21 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error } {
+priv fn run() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, macos.keyboard.Keyboard, std.sys.Stdio } fails { macos.loop.Error, macos.hotkeys.Error, macos.apps.Error, macos.keyboard.Error, macos.keyboard.NameError } {
     let l = macos.loop.MainLoop.open()?
     defer macos.loop.MainLoop.close(move l)
-    let modifiers = macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.ALT | macos.keys.CMD }
-    let binding = macos.hotkeys.Binding { id: 1, chord: macos.hotkeys.Chord { key: K, modifiers } }
-    macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [binding] })?
+    bind(l)?
     macos.apps.Apps.observe(l)?
-    std.sys.Stdio.eprintln("Listening for Control-Option-Command-K.")
+    macos.keyboard.Keyboard.observe_layout(l)
     while macos.loop.MainLoop.next(l, .Some(30_000_000_000))? is .Some(event) {
         std.sys.Stdio.eprintln("${event}")
+        if event == .LayoutChanged { bind(l)? }
     }
+}
+
+/// Binds the shortcut to the key that types K on the current layout.
+priv fn bind(l: macos.loop.Loop) needs { macos.hotkeys.HotKeys, macos.keyboard.Keyboard, std.sys.Stdio } fails { macos.hotkeys.Error, macos.keyboard.Error, macos.keyboard.NameError } {
+    let chord = macos.keyboard.Keyboard.layout()?.chord(SHORTCUT)?
+    macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [macos.hotkeys.Binding { id: 1, chord }] })?
+    std.sys.Stdio.eprintln("Listening for ${SHORTCUT} on key ${chord.key}.")
 }

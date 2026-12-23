@@ -1,6 +1,6 @@
 /// The main run loop, shared by every source of events.
 ///
-/// Sources belong to the loop: `HotKeys.bind`, `Apps.observe` and the calls below add to it, and
+/// Sources belong to the loop: `HotKeys.bind`, `Apps.observe`, `Keyboard.observe_layout` and the calls below add to it, and
 /// `MainLoop.close` stops them all. Events arrive in order from one `MainLoop.next`.
 namespace macos.loop
 
@@ -14,6 +14,8 @@ pub enum Event {
     HotkeysRestarted
     /// An application launched, quit or came to the front.
     App(macos.apps.Change)
+    /// The keyboard layout may have changed, so read it again and rebind any chords made from it.
+    LayoutChanged
     /// A watched descriptor is readable. This repeats until it has been read.
     Ready(i32)
     /// The timer with this id fired.
