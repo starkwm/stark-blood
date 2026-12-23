@@ -24,7 +24,7 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 Add the package, allowing its C calls and the four callbacks macOS makes:
 
 ```sh
-blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.2.0 \
+blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.3.0 \
   --allow-ffi --allow-callback stark_macos_app_changed \
   --allow-callback stark_macos_layout_changed \
   --allow-callback stark_macos_ready --allow-callback stark_macos_tap
