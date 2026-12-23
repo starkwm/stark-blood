@@ -1,0 +1,54 @@
+/// The main run loop, shared by every source of events.
+///
+/// Sources belong to the loop: `HotKeys.bind` and the calls below add to it, and `MainLoop.close`
+/// stops them all. Events arrive in order from one `MainLoop.next`.
+namespace macos.loop
+
+/// The open loop. It must be closed.
+pub linear struct Loop { priv id: u64 }
+
+@derive(Eq, Show)
+pub enum Event {
+    Hotkey(macos.hotkeys.Hit)
+    /// macOS turned the event tap off and it was turned back on. Keys may have been missed.
+    HotkeysRestarted
+    /// A watched descriptor is readable. This repeats until it has been read.
+    Ready(i32)
+    /// The timer with this id fired.
+    Timer(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `open` and `next` only work on the main thread.
+    NotMainThread
+    /// Another `Loop` is open.
+    AlreadyOpen
+    WatchFailed
+    /// The run loop ended by itself.
+    LoopFailed
+}
+
+pub service MainLoop {
+    fn open() -> Loop fails { Error }
+    /// Waits for the next event. `.None` waits forever; a timeout of 0 polls.
+    fn next(l: Loop, timeout_ns: Option<u64>) -> Option<Event> fails { Error }
+    /// Reports when `fd` is readable. Call `unwatch` before closing `fd`.
+    fn watch(l: Loop, fd: i32) fails { Error }
+    /// Stops watching `fd` and drops any event waiting for it.
+    fn unwatch(l: Loop, fd: i32)
+    /// Fires `id` once after `delay_ns`, not counting time asleep. Reusing an id restarts its timer.
+    fn after(l: Loop, id: u64, delay_ns: u64)
+    /// Stops a timer and drops its event if it already fired.
+    fn cancel(l: Loop, id: u64)
+    /// Stops every source.
+    fn close(move l: Loop)
+}
+
+// Only this package's layers make and unmake loops.
+fn new_loop(id: u64) -> Loop { Loop { id } }
+
+fn end_loop(move l: Loop) -> u64 {
+    let Loop { id } = move l
+    id
+}

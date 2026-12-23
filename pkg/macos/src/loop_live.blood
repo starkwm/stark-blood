@@ -1,0 +1,258 @@
+/// The live loop. C callbacks need its state, so it is one block of C words at the same address until
+/// the loop closes. The callbacks and every call run on the main thread, so nothing is locked.
+namespace macos.loop
+
+// The first and last queued event, then the first watch and timer. Each list ends with 0.
+priv const EVENTS: u64 = 0
+priv const LAST_EVENT: u64 = 1
+priv const WATCHES: u64 = 2
+priv const TIMERS: u64 = 3
+/// Owned by `macos.hotkeys`: its block of words, or 0.
+const HOTKEYS: u64 = 4
+priv const STATE_WORDS: u64 = 5
+
+// An event's words: next, kind, and three values that depend on the kind.
+const HOTKEY: u64 = 0
+const RESTARTED: u64 = 1
+priv const READY: u64 = 2
+priv const TIMER: u64 = 3
+
+priv const READ_CALLBACK: u64 = 1
+/// `kCFRunLoopRunFinished`: nothing is left to wait for.
+priv const RUN_FINISHED: i32 = 1
+priv const FOREVER_NS: u64 = 1_000_000_000_000_000_000
+
+fn state_new() -> u64 needs { macos.system.Mac } { macos.system.words(STATE_WORDS) }
+
+/// Stops every source and frees the state.
+fn state_free(state: u64) needs { macos.system.Mac } {
+    macos.hotkeys.stop(state)
+    while macos.system.word(state, WATCHES) != 0 { drop_watch(state, macos.system.word(state, WATCHES), WATCHES, state) }
+    let timer = macos.system.word(state, TIMERS)
+    while timer != 0 {
+        let next = macos.system.word(timer, 0)
+        macos.system.Mac.free(timer)
+        timer = next
+    }
+    while take(state) is .Some(_) {}
+    macos.system.Mac.free(state)
+}
+
+/// Queues an event and makes a waiting `next` return.
+fn enqueue(state: u64, kind: u64, a: u64, b: u64, c: u64) needs { macos.system.Mac } {
+    let event = macos.system.words(5)
+    macos.system.set_word(event, 1, kind)
+    macos.system.set_word(event, 2, a)
+    macos.system.set_word(event, 3, b)
+    macos.system.set_word(event, 4, c)
+    let last = macos.system.word(state, LAST_EVENT)
+    if last == 0 { macos.system.set_word(state, EVENTS, event) } else { macos.system.set_word(last, 0, event) }
+    macos.system.set_word(state, LAST_EVENT, event)
+    macos.system.Mac.loop_stop(macos.system.Mac.main_loop())
+}
+
+/// Takes the oldest queued event.
+fn take(state: u64) -> Option<Event> needs { macos.system.Mac } {
+    let event = macos.system.word(state, EVENTS)
+    if event == 0 { return .None }
+    let next = macos.system.word(event, 0)
+    macos.system.set_word(state, EVENTS, next)
+    if next == 0 { macos.system.set_word(state, LAST_EVENT, 0) }
+    let kind = macos.system.word(event, 1)
+    let a = macos.system.word(event, 2)
+    let b = macos.system.word(event, 3)
+    let c = macos.system.word(event, 4)
+    macos.system.Mac.free(event)
+    if kind == HOTKEY {
+        let modifiers = macos.keys.Modifiers { bits: c.to_u32() }
+        return .Some(.Hotkey(macos.hotkeys.Hit { id: a, chord: macos.hotkeys.Chord { key: b.to_u16(), modifiers } }))
+    }
+    if kind == READY { return .Some(.Ready(a.to_i32())) }
+    if kind == TIMER { return .Some(.Timer(a)) }
+    .Some(.HotkeysRestarted)
+}
+
+/// Removes queued events of `kind` whose first value is `a`.
+priv fn forget(state: u64, kind: u64, a: u64) needs { macos.system.Mac } {
+    let before: u64 = 0
+    let event = macos.system.word(state, EVENTS)
+    while event != 0 {
+        let next = macos.system.word(event, 0)
+        if macos.system.word(event, 1) == kind && macos.system.word(event, 2) == a {
+            if before == 0 { macos.system.set_word(state, EVENTS, next) } else { macos.system.set_word(before, 0, next) }
+            if next == 0 { macos.system.set_word(state, LAST_EVENT, before) }
+            macos.system.Mac.free(event)
+        } else {
+            before = event
+        }
+        event = next
+    }
+}
+
+// A watch's words: next, descriptor object, run loop source, fd.
+
+/// `CFFileDescriptorCallBack`: fires once each time `wait` enables it.
+@c_fn("stark_macos_ready")
+priv fn on_ready(descriptor: u64, _callbacks: u64, state: u64) needs { macos.system.Mac } {
+    enqueue(state, READY, macos.system.Mac.descriptor_fd(descriptor).to_u64(), 0, 0)
+}
+
+fn watch_fd(state: u64, fd: i32) -> bool needs { macos.system.Mac } {
+    if fd < 0 { return false }
+    unwatch_fd(state, fd)
+    // `CFFileDescriptorContext`: version, info, then three unused callbacks. It is copied.
+    let context = macos.system.words(5)
+    defer macos.system.Mac.free(context)
+    macos.system.set_word(context, 1, state)
+    let descriptor = macos.system.Mac.descriptor_create(0, fd, 0, macos.system.Mac.ready_callback(), context)
+    if descriptor == 0 { return false }
+    let source = macos.system.Mac.descriptor_source(0, descriptor, 0)
+    if source == 0 {
+        macos.system.Mac.release(descriptor)
+        return false
+    }
+    macos.system.Mac.loop_add(macos.system.Mac.main_loop(), source, macos.system.default_mode())
+    let watch = macos.system.words(4)
+    macos.system.set_word(watch, 0, macos.system.word(state, WATCHES))
+    macos.system.set_word(watch, 1, descriptor)
+    macos.system.set_word(watch, 2, source)
+    macos.system.set_word(watch, 3, fd.to_u64())
+    macos.system.set_word(state, WATCHES, watch)
+    true
+}
+
+fn unwatch_fd(state: u64, fd: i32) needs { macos.system.Mac } {
+    if fd < 0 { return }
+    let holder = state
+    let slot = WATCHES
+    loop {
+        let watch = macos.system.word(holder, slot)
+        if watch == 0 { break }
+        if macos.system.word(watch, 3) == fd.to_u64() {
+            drop_watch(state, watch, slot, holder)
+            break
+        }
+        holder = watch
+        slot = 0
+    }
+}
+
+/// Unlinks `watch` from word `slot` of `holder`, then stops and frees it.
+priv fn drop_watch(state: u64, watch: u64, slot: u64, holder: u64) needs { macos.system.Mac } {
+    macos.system.set_word(holder, slot, macos.system.word(watch, 0))
+    let descriptor = macos.system.word(watch, 1)
+    let source = macos.system.word(watch, 2)
+    macos.system.Mac.source_invalidate(source)
+    macos.system.Mac.descriptor_invalidate(descriptor)
+    macos.system.Mac.release(source)
+    macos.system.Mac.release(descriptor)
+    forget(state, READY, macos.system.word(watch, 3))
+    macos.system.Mac.free(watch)
+}
+
+// A timer's words: next, id, and the uptime at which it is due. The list is sorted by due time.
+
+fn start_timer(state: u64, id: u64, delay_ns: u64) needs { macos.system.Mac } {
+    cancel_timer(state, id)
+    let due = macos.system.uptime_ns() + std.num.min(delay_ns, FOREVER_NS)
+    let holder = state
+    let slot = TIMERS
+    loop {
+        let timer = macos.system.word(holder, slot)
+        if timer == 0 || macos.system.word(timer, 2) > due { break }
+        holder = timer
+        slot = 0
+    }
+    let timer = macos.system.words(3)
+    macos.system.set_word(timer, 0, macos.system.word(holder, slot))
+    macos.system.set_word(timer, 1, id)
+    macos.system.set_word(timer, 2, due)
+    macos.system.set_word(holder, slot, timer)
+}
+
+fn cancel_timer(state: u64, id: u64) needs { macos.system.Mac } {
+    forget(state, TIMER, id)
+    let holder = state
+    let slot = TIMERS
+    loop {
+        let timer = macos.system.word(holder, slot)
+        if timer == 0 { break }
+        if macos.system.word(timer, 1) == id {
+            macos.system.set_word(holder, slot, macos.system.word(timer, 0))
+            macos.system.Mac.free(timer)
+            break
+        }
+        holder = timer
+        slot = 0
+    }
+}
+
+/// Queues every timer that is due.
+priv fn fire_timers(state: u64, now: u64) needs { macos.system.Mac } {
+    loop {
+        let timer = macos.system.word(state, TIMERS)
+        if timer == 0 || macos.system.word(timer, 2) > now { break }
+        macos.system.set_word(state, TIMERS, macos.system.word(timer, 0))
+        enqueue(state, TIMER, macos.system.word(timer, 1), 0, 0)
+        macos.system.Mac.free(timer)
+    }
+}
+
+/// Runs the main run loop until something is queued or `timeout_ns` passes.
+fn wait(state: u64, timeout_ns: Option<u64>) -> Option<Event> needs { macos.system.Mac } fails { Error } {
+    let pool = macos.system.Mac.pool_push()
+    defer macos.system.Mac.pool_pop(pool)
+    let deadline = macos.system.uptime_ns() + std.num.min(timeout_ns ?? FOREVER_NS, FOREVER_NS)
+    loop {
+        let now = macos.system.uptime_ns()
+        fire_timers(state, now)
+        let queued = take(state)
+        if queued is .Some(_) { return queued }
+
+        let watch = macos.system.word(state, WATCHES)
+        while watch != 0 {
+            macos.system.Mac.descriptor_enable(macos.system.word(watch, 1), READ_CALLBACK)
+            watch = macos.system.word(watch, 0)
+        }
+        let timer = macos.system.word(state, TIMERS)
+        let until = if timer == 0 { deadline } else { std.num.min(deadline, macos.system.word(timer, 2)) }
+        let left = if until > now { until - now } else { 0 }
+        let result = macos.system.Mac.loop_run(macos.system.default_mode(), left.to_f64() / 1.0e9, 0)
+
+        let event = take(state)
+        if event is .Some(_) { return event }
+        // An empty run loop returns at once, so sleep for a timer and fail if nothing can ever arrive.
+        if result == RUN_FINISHED {
+            if timer == 0 && timeout_ns is .None { fail .LoopFailed }
+            macos.system.sleep_ns(left)
+        }
+        // Other code may stop the run loop, so keep waiting while there is time.
+        if macos.system.uptime_ns() >= deadline {
+            fire_timers(state, macos.system.uptime_ns())
+            return take(state)
+        }
+    }
+}
+
+pub layer MainLoop.Live: MainLoop needs { macos.system.Mac } {
+    let opened: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn open() -> Loop fails { Error } {
+        if macos.system.Mac.is_main_thread() == 0 { fail .NotMainThread }
+        if opened.with_mutex({ mut is_open => std.mem.replace(mut is_open, true) }) { fail .AlreadyOpen }
+        new_loop(state_new())
+    }
+    fn next(l: Loop, timeout_ns: Option<u64>) -> Option<Event> fails { Error } {
+        if macos.system.Mac.is_main_thread() == 0 { fail .NotMainThread }
+        wait(l.id, timeout_ns)?
+    }
+    fn watch(l: Loop, fd: i32) fails { Error } {
+        if !watch_fd(l.id, fd) { fail .WatchFailed }
+    }
+    fn unwatch(l: Loop, fd: i32) { unwatch_fd(l.id, fd) }
+    fn after(l: Loop, id: u64, delay_ns: u64) { start_timer(l.id, id, delay_ns) }
+    fn cancel(l: Loop, id: u64) { cancel_timer(l.id, id) }
+    fn close(move l: Loop) {
+        state_free(end_loop(move l))
+        opened.with_mutex { mut is_open => is_open = false }
+    }
+}

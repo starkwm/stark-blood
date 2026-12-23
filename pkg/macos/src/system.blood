@@ -2,6 +2,9 @@
 /// are plain addresses here.
 namespace macos.system
 
+@repr(C) @derive(Copy)
+pub struct Timespec { seconds: i64, nanoseconds: i64 }
+
 /// One word, passed to C by address.
 @repr(C) @derive(Copy)
 pub struct Word { value: u64 }
@@ -14,6 +17,7 @@ pub shareable extern service Mac {
     fn load_symbol(mut to: u64, from: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
     fn is_main_thread() -> i32 = "pthread_main_np"
     fn clock_ns(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    fn nanosleep(time: Timespec, left: u64) -> i32 = "nanosleep"
     fn is_trusted() -> u8 = "AXIsProcessTrusted"
 
     fn release(object: u64) = "CFRelease"
@@ -73,6 +77,10 @@ pub fn same_string(a: u64, b: u64) -> bool needs { Mac } {
 
 /// Nanoseconds since boot, not counting sleep.
 pub fn uptime_ns() -> u64 needs { Mac } { Mac.clock_ns(UPTIME) }
+
+pub fn sleep_ns(ns: u64) needs { Mac } {
+    let _ = Mac.nanosleep(Timespec { seconds: (ns / 1_000_000_000).to_i64(), nanoseconds: (ns % 1_000_000_000).to_i64() }, 0)
+}
 
 /// Word `index` of the C memory at `address`. This copies through C because a layer that needs
 /// `std.Unsafe` cannot be provided by another package.

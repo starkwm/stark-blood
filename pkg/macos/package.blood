@@ -17,6 +17,7 @@ Package {
             "close",
             "free",
             "memcpy",
+            "nanosleep",
             "pipe",
             "pthread_main_np",
             "write",

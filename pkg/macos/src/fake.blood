@@ -1,0 +1,133 @@
+/// A Mac for tests. One layer serves every service, so events arrive in the order they happen.
+namespace macos.fake
+
+/// What a test does to the fake Mac.
+pub service Control {
+    /// Presses a key and returns what the frontmost application would see.
+    fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery
+    /// Sets the localized name of the frontmost application.
+    fn focus(name: str)
+    /// Grants or removes Accessibility permission.
+    fn permit(allowed: bool)
+    /// Acts as if macOS had turned the event tap off.
+    fn interrupt()
+    /// Makes a watched descriptor readable once. Ignored unless it is watched.
+    fn ready(fd: i32)
+    /// Moves time forward and fires the timers that are due.
+    fn advance(ns: u64)
+}
+
+@derive(Copy)
+priv struct Timer { id: u64, due: u64 }
+
+priv struct State {
+    is_open: bool = false
+    events: Vec<macos.loop.Event> = []
+    bindings: Option<macos.hotkeys.Bindings> = .None
+    allowed: bool = true
+    front: str = ""
+    watched: Vec<i32> = []
+    timers: Vec<Timer> = []
+    now: u64 = 0
+}
+
+/// Closing the loop stops its sources and leaves the rest of the Mac alone.
+priv fn close_in(mut s: State) {
+    s.is_open = false
+    s.events.clear()
+    s.bindings = .None
+    s.watched.clear()
+    s.timers.clear()
+}
+
+priv fn press_in(mut s: State, chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery {
+    let .Some(b) = s.bindings.clone() else { return .Forward }
+    if b.ignored_apps.contains(s.front) { return .Forward }
+    for item in b.items {
+        if item.chord.accepts(chord) {
+            s.events.push(.Hotkey(macos.hotkeys.Hit { id: item.id, chord }))
+            return item.delivery
+        }
+    }
+    .Forward
+}
+
+priv fn cancel_in(mut s: State, id: u64) {
+    s.timers.retain { t => t.id != id }
+    s.events.retain { e => e != .Timer(id) }
+}
+
+priv fn start_in(mut s: State, id: u64, delay_ns: u64) {
+    cancel_in(mut s, id)
+    let due = s.now + delay_ns
+    s.timers.push(Timer { id, due })
+}
+
+priv fn unwatch_in(mut s: State, fd: i32) {
+    s.watched.retain { w => w != fd }
+    s.events.retain { e => e != .Ready(fd) }
+}
+
+priv fn advance_in(mut s: State, ns: u64) {
+    s.now += ns
+    loop {
+        let first: Option<Timer> = .None
+        for t in s.timers {
+            let sooner = if first is .Some(f) { t.due < f.due } else { true }
+            if t.due <= s.now && sooner { first = .Some(t) }
+        }
+        let .Some(timer) = first else { break }
+        s.timers.retain { t => t.id != timer.id }
+        s.events.push(.Timer(timer.id))
+    }
+}
+
+pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, Control {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+    fn open() -> macos.loop.Loop fails { macos.loop.Error } {
+        if state.with_mutex({ mut s => std.mem.replace(mut s.is_open, true) }) { fail .AlreadyOpen }
+        macos.loop.new_loop(1)
+    }
+    /// Never waits: `.None` means that nothing has happened.
+    fn next(l: macos.loop.Loop, timeout_ns: Option<u64>) -> Option<macos.loop.Event> {
+        let _ = l.id
+        let _ = timeout_ns
+        state.with_mutex { mut s => try { Option.Some(s.events.remove(0)?) } catch { std.NotFound { .. } => Option<macos.loop.Event>.None } }
+    }
+    fn watch(l: macos.loop.Loop, fd: i32) {
+        let _ = l.id
+        state.with_mutex { mut s => if !s.watched.contains(fd) { s.watched.push(fd) } }
+    }
+    fn unwatch(l: macos.loop.Loop, fd: i32) {
+        let _ = l.id
+        state.with_mutex { mut s => unwatch_in(mut s, fd) }
+    }
+    fn after(l: macos.loop.Loop, id: u64, delay_ns: u64) {
+        let _ = l.id
+        state.with_mutex { mut s => start_in(mut s, id, delay_ns) }
+    }
+    fn cancel(l: macos.loop.Loop, id: u64) {
+        let _ = l.id
+        state.with_mutex { mut s => cancel_in(mut s, id) }
+    }
+    fn close(move l: macos.loop.Loop) {
+        let _ = macos.loop.end_loop(move l)
+        state.with_mutex { mut s => close_in(mut s) }
+    }
+    fn permitted() -> bool { state.with_mutex { mut s => s.allowed } }
+    fn bind(l: macos.loop.Loop, move bindings: macos.hotkeys.Bindings) fails { macos.hotkeys.Error } {
+        let _ = l.id
+        if !state.with_mutex({ mut s => s.allowed }) { fail .NotPermitted }
+        state.with_mutex { mut s => s.bindings = .Some(move bindings) }
+    }
+    fn unbind(l: macos.loop.Loop) {
+        let _ = l.id
+        state.with_mutex { mut s => s.bindings = .None }
+    }
+    fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery { state.with_mutex { mut s => press_in(mut s, chord) } }
+    fn focus(name: str) { state.with_mutex { mut s => s.front = name.clone() } }
+    fn permit(allowed: bool) { state.with_mutex { mut s => s.allowed = allowed } }
+    fn interrupt() { state.with_mutex { mut s => if s.bindings is .Some(_) { s.events.push(.HotkeysRestarted) } } }
+    fn ready(fd: i32) { state.with_mutex { mut s => if s.watched.contains(fd) { s.events.push(.Ready(fd)) } } }
+    fn advance(ns: u64) { state.with_mutex { mut s => advance_in(mut s, ns) } }
+}

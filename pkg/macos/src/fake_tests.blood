@@ -1,0 +1,120 @@
+/// Tests of the fake Mac, written the way a program would use it.
+namespace macos.fake
+
+fn chord(key: u16, bits: u32) -> macos.hotkeys.Chord { macos.hotkeys.Chord { key, modifiers: macos.keys.Modifiers { bits } } }
+
+fn bound(id: u64, key: u16, delivery: macos.hotkeys.Delivery) -> macos.hotkeys.Binding {
+    macos.hotkeys.Binding { id, chord: chord(key, 0), delivery }
+}
+
+/// The ids of every waiting hotkey, timer and descriptor event, in order.
+fn drain(l: macos.loop.Loop) -> Vec<str> needs { macos.loop.MainLoop } fails { macos.loop.Error } {
+    let seen: Vec<str> = []
+    while macos.loop.MainLoop.next(l, .Some(0))? is .Some(event) {
+        match event {
+            .Hotkey(hit) => seen.push("key ${hit.id}")
+            .HotkeysRestarted => seen.push("restarted")
+            .Ready(fd) => seen.push("ready ${fd}")
+            .Timer(id) => seen.push("timer ${id}")
+        }
+    }
+    seen
+}
+
+test "bindings swallow, forward, and give way to ignored applications" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        let command_k = macos.hotkeys.Binding { id: 3, chord: chord(40, macos.keys.CMD) }
+        macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings {
+            items: [bound(1, 0, .Swallow), bound(2, 1, .Forward), command_k]
+            ignored_apps: ["Terminal"]
+        })?
+        assert Control.press(chord(0, 0)) == .Swallow
+        assert Control.press(chord(1, 0)) == .Forward
+        assert Control.press(chord(40, macos.keys.LCMD)) == .Swallow
+        assert Control.press(chord(40, 0)) == .Forward
+        Control.focus("Terminal")
+        assert Control.press(chord(0, 0)) == .Forward
+        assert drain(l)? == ["key 1", "key 2", "key 3"]
+    }
+}
+
+test "binding again replaces the bindings, and unbinding stops them" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [bound(1, 0, .Swallow)] })?
+        macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [bound(2, 1, .Swallow)] })?
+        assert Control.press(chord(0, 0)) == .Forward
+        assert Control.press(chord(1, 0)) == .Swallow
+        macos.hotkeys.HotKeys.unbind(l)
+        assert Control.press(chord(1, 0)) == .Forward
+        assert drain(l)? == ["key 2"]
+    }
+}
+
+test "binding without permission fails" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        Control.permit(false)
+        let refused = try { macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings {})?; false } catch {
+            macos.hotkeys.Error.NotPermitted => true
+            macos.hotkeys.Error.TapFailed => false
+        }
+        assert refused
+    }
+}
+
+test "a restarted timer debounces, and timers fire in due order" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        macos.loop.MainLoop.after(l, 1, 200)
+        Control.advance(150)
+        macos.loop.MainLoop.after(l, 1, 200)
+        Control.advance(150)
+        assert drain(l)?.is_empty()
+        macos.loop.MainLoop.after(l, 2, 10)
+        macos.loop.MainLoop.after(l, 3, 5)
+        macos.loop.MainLoop.cancel(l, 3)
+        Control.advance(50)
+        assert drain(l)? == ["timer 2", "timer 1"]
+    }
+}
+
+test "unwatching drops waiting events, and other sources keep their order" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        macos.hotkeys.HotKeys.bind(l, macos.hotkeys.Bindings { items: [bound(1, 0, .Swallow)] })?
+        macos.loop.MainLoop.watch(l, 5)?
+        macos.loop.MainLoop.watch(l, 6)?
+        Control.ready(4)
+        Control.ready(5)
+        assert Control.press(chord(0, 0)) == .Swallow
+        Control.ready(6)
+        Control.interrupt()
+        macos.loop.MainLoop.unwatch(l, 6)
+        assert drain(l)? == ["ready 5", "key 1", "restarted"]
+    }
+}
+
+test "one loop is open at a time" {
+    provide { Mac } {
+        let l = macos.loop.MainLoop.open()?
+        let refused = try {
+            let second = macos.loop.MainLoop.open()?
+            macos.loop.MainLoop.close(move second)
+            false
+        } catch {
+            macos.loop.Error.AlreadyOpen => true
+            macos.loop.Error.NotMainThread | macos.loop.Error.WatchFailed | macos.loop.Error.LoopFailed => false
+        }
+        assert refused
+        macos.loop.MainLoop.close(move l)
+        let again = macos.loop.MainLoop.open()?
+        macos.loop.MainLoop.close(move again)
+    }
+}
