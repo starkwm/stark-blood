@@ -1,0 +1,294 @@
+/// The event tap. Its callback may only use C memory, so the bindings and the event queue live there.
+/// The callback and every `HotKeys` call run on the main thread, so none of it is locked.
+namespace macos.hotkeys
+
+priv const KEY_DOWN: u32 = 10
+priv const DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE
+priv const DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF
+priv const FIELD_KEYCODE: u32 = 9
+priv const READ_CALLBACK: u64 = 1
+/// `kCFRunLoopRunFinished`: nothing is left to wait for.
+priv const RUN_FINISHED: i32 = 1
+priv const FOREVER: f64 = 1.0e10
+priv const QUEUE_CAPACITY: u64 = 64
+
+// What the callbacks read is one block of C words, at the same address until the tap closes.
+priv const BINDINGS: u64 = 0
+priv const BINDING_COUNT: u64 = 1
+priv const IGNORED: u64 = 2
+priv const IGNORED_COUNT: u64 = 3
+priv const PORT: u64 = 4
+priv const SOURCE: u64 = 5
+/// The first `Watch` in a linked list, or 0.
+priv const WATCHES: u64 = 6
+priv const QUEUE: u64 = 7
+priv const HEAD: u64 = 8
+priv const QUEUED: u64 = 9
+priv const LIVE_WORDS: u64 = 10
+
+/// A binding's words: id, key, modifiers, and 1 to forward the key.
+priv const BINDING_WORDS: u64 = 4
+/// A queued event's words: kind, then id, key and modifiers for a hit, or the descriptor.
+priv const EVENT_WORDS: u64 = 4
+/// A watch's words: the next watch, the descriptor object and its run loop source.
+priv const WATCH_WORDS: u64 = 3
+
+priv const PRESSED: u64 = 0
+priv const RESTARTED: u64 = 1
+priv const READY: u64 = 2
+
+/// The address of a new live block with no bindings and no tap.
+fn live_new() -> u64 needs { macos.system.Mac } {
+    let live = macos.system.words(LIVE_WORDS)
+    macos.system.set_word(live, QUEUE, macos.system.words(QUEUE_CAPACITY * EVENT_WORDS))
+    live
+}
+
+/// Replaces the bindings and frees the old ones.
+fn live_publish(live: u64, bindings: Bindings) needs { macos.system.Mac } {
+    free_bindings(live)
+    let count = bindings.items.len()
+    let items = macos.system.words(count * BINDING_WORDS + 1)
+    for i in 0..count {
+        let b = bindings.items[i]
+        let at = i * BINDING_WORDS
+        macos.system.set_word(items, at, b.id)
+        macos.system.set_word(items, at + 1, b.chord.key.to_u64())
+        macos.system.set_word(items, at + 2, b.chord.modifiers.bits.to_u64())
+        macos.system.set_word(items, at + 3, if b.delivery == .Forward { 1 } else { 0 })
+    }
+    let ignored_count = bindings.ignored_apps.len()
+    let ignored = macos.system.words(ignored_count + 1)
+    for i in 0..ignored_count { macos.system.set_word(ignored, i, macos.system.cf_string(bindings.ignored_apps[i])) }
+
+    macos.system.set_word(live, BINDINGS, items)
+    macos.system.set_word(live, BINDING_COUNT, count)
+    macos.system.set_word(live, IGNORED, ignored)
+    macos.system.set_word(live, IGNORED_COUNT, ignored_count)
+}
+
+priv fn free_bindings(live: u64) needs { macos.system.Mac } {
+    let ignored = macos.system.word(live, IGNORED)
+    for i in 0..macos.system.word(live, IGNORED_COUNT) {
+        let name = macos.system.word(ignored, i)
+        if name != 0 { macos.system.Mac.release(name) }
+    }
+    macos.system.Mac.free(ignored)
+    macos.system.Mac.free(macos.system.word(live, BINDINGS))
+}
+
+/// Stops the tap and watches, then frees everything `live` owns.
+fn live_free(live: u64) needs { macos.system.Mac } {
+    let port = macos.system.word(live, PORT)
+    if port != 0 {
+        macos.system.Mac.tap_enable(port, false)
+        macos.system.Mac.port_invalidate(port)
+        macos.system.Mac.release(macos.system.word(live, SOURCE))
+        macos.system.Mac.release(port)
+    }
+    let watch = macos.system.word(live, WATCHES)
+    while watch != 0 {
+        let next = macos.system.word(watch, 0)
+        let descriptor = macos.system.word(watch, 1)
+        let source = macos.system.word(watch, 2)
+        macos.system.Mac.source_invalidate(source)
+        macos.system.Mac.descriptor_invalidate(descriptor)
+        macos.system.Mac.release(source)
+        macos.system.Mac.release(descriptor)
+        macos.system.Mac.free(watch)
+        watch = next
+    }
+    free_bindings(live)
+    macos.system.Mac.free(macos.system.word(live, QUEUE))
+    macos.system.Mac.free(live)
+}
+
+/// Adds an event for `next`. False when the queue is full.
+priv fn enqueue(live: u64, event: [u64; 4]) -> bool needs { macos.system.Mac } {
+    let queued = macos.system.word(live, QUEUED)
+    if queued == QUEUE_CAPACITY { return false }
+    let at = (macos.system.word(live, HEAD) + queued) % QUEUE_CAPACITY * EVENT_WORDS
+    for i in 0..EVENT_WORDS { macos.system.set_word(macos.system.word(live, QUEUE), at + i, event[i]) }
+    macos.system.set_word(live, QUEUED, queued + 1)
+    true
+}
+
+/// Takes the oldest queued event.
+fn live_take(live: u64) -> Option<Event> needs { macos.system.Mac } {
+    let queued = macos.system.word(live, QUEUED)
+    if queued == 0 { return .None }
+    let queue = macos.system.word(live, QUEUE)
+    let head = macos.system.word(live, HEAD)
+    let at = head * EVENT_WORDS
+    macos.system.set_word(live, HEAD, (head + 1) % QUEUE_CAPACITY)
+    macos.system.set_word(live, QUEUED, queued - 1)
+    let kind = macos.system.word(queue, at)
+    let value = macos.system.word(queue, at + 1)
+    if kind == PRESSED {
+        let modifiers = macos.keys.Modifiers { bits: macos.system.word(queue, at + 3).to_u32() }
+        return .Some(.Pressed(Hit { id: value, chord: Chord { key: macos.system.word(queue, at + 2).to_u16(), modifiers } }))
+    }
+    if kind == READY { return .Some(.Ready(value.to_i32())) }
+    .Some(.Restarted)
+}
+
+/// Handles one tap event and returns whether the application should see it. `is_ignored` looks up
+/// the frontmost application, which asks another process, so it runs only for a match.
+fn live_judge(live: u64, kind: u32, event: u64, is_ignored: (u64, u64) -> bool) -> bool needs { macos.system.Mac } {
+    if kind == DISABLED_BY_TIMEOUT || kind == DISABLED_BY_USER_INPUT {
+        let port = macos.system.word(live, PORT)
+        if port != 0 { macos.system.Mac.tap_enable(port, true) }
+        let _ = enqueue(live, [RESTARTED, 0, 0, 0])
+        return true
+    }
+    if kind != KEY_DOWN { return true }
+    let code = macos.system.Mac.event_field(event, FIELD_KEYCODE)
+    if code < 0 || code > 0xFFFF { return true }
+    let held = macos.keys.Modifiers.from_event(macos.system.Mac.event_flags(event))
+    let pressed = Chord { key: code.to_u16(), modifiers: held }
+    let bindings = macos.system.word(live, BINDINGS)
+    for i in 0..macos.system.word(live, BINDING_COUNT) {
+        let at = i * BINDING_WORDS
+        let modifiers = macos.keys.Modifiers { bits: macos.system.word(bindings, at + 2).to_u32() }
+        if (Chord { key: macos.system.word(bindings, at + 1).to_u16(), modifiers }).accepts(pressed) {
+            let ignored_count = macos.system.word(live, IGNORED_COUNT)
+            if ignored_count > 0 && is_ignored(macos.system.word(live, IGNORED), ignored_count) { return true }
+            // A full queue passes the key on, so it is never swallowed without a hit.
+            let queued = enqueue(live, [PRESSED, macos.system.word(bindings, at), pressed.key.to_u64(), held.bits.to_u64()])
+            return !queued || macos.system.word(bindings, at + 3) != 0
+        }
+    }
+    true
+}
+
+priv fn frontmost_is_one_of(names: u64, count: u64) -> bool needs { macos.system.Mac } {
+    let pool = macos.system.Mac.pool_push()
+    defer macos.system.Mac.pool_pop(pool)
+    let workspace = macos.system.Mac.send(macos.system.Mac.class(c"NSWorkspace"), macos.system.Mac.selector(c"sharedWorkspace"))
+    let app = macos.system.Mac.send(workspace, macos.system.Mac.selector(c"frontmostApplication"))
+    let name = macos.system.Mac.send(app, macos.system.Mac.selector(c"localizedName"))
+    for i in 0..count {
+        if macos.system.same_string(macos.system.word(names, i), name) { return true }
+    }
+    false
+}
+
+/// `CGEventTapCallBack`: returns the event to pass it on, or 0 to drop it.
+@c_fn("stark_macos_tap")
+priv fn on_event(_proxy: u64, kind: u32, event: u64, live: u64) -> u64 {
+    provide { macos.system.Mac } {
+        let pass = live_judge(live, kind, event) { names, count => frontmost_is_one_of(names, count) }
+        if macos.system.word(live, QUEUED) > 0 { macos.system.Mac.loop_stop(macos.system.Mac.main_loop()) }
+        if pass { event } else { 0 }
+    }
+}
+
+/// `CFFileDescriptorCallBack`: fires once each time `live_next` enables it.
+@c_fn("stark_macos_ready")
+priv fn on_ready(descriptor: u64, _callbacks: u64, live: u64) {
+    provide { macos.system.Mac } {
+        let fd = macos.system.Mac.descriptor_fd(descriptor)
+        let _ = enqueue(live, [READY, fd.to_u64(), 0, 0])
+        macos.system.Mac.loop_stop(macos.system.Mac.main_loop())
+    }
+}
+
+priv fn add_source(source: u64) needs { macos.system.Mac } {
+    macos.system.Mac.loop_add(macos.system.Mac.main_loop(), source, macos.system.default_mode())
+}
+
+fn live_watch(live: u64, fd: i32) -> bool needs { macos.system.Mac } {
+    // `CFFileDescriptorContext`: version, info, then three unused callbacks. It is copied.
+    let context = macos.system.words(5)
+    defer macos.system.Mac.free(context)
+    macos.system.set_word(context, 1, live)
+    let descriptor = macos.system.Mac.descriptor_create(0, fd, 0, macos.system.Mac.ready_callback(), context)
+    if descriptor == 0 { return false }
+    let source = macos.system.Mac.descriptor_source(0, descriptor, 0)
+    if source == 0 {
+        macos.system.Mac.release(descriptor)
+        return false
+    }
+    add_source(source)
+    let watch = macos.system.words(WATCH_WORDS)
+    macos.system.set_word(watch, 0, macos.system.word(live, WATCHES))
+    macos.system.set_word(watch, 1, descriptor)
+    macos.system.set_word(watch, 2, source)
+    macos.system.set_word(live, WATCHES, watch)
+    true
+}
+
+fn live_start(live: u64) -> bool needs { macos.system.Mac } {
+    // The HID event tap, ahead of other taps, allowed to drop events.
+    let port = macos.system.Mac.tap_create(0, 0, 0, 1u64 << KEY_DOWN.to_u64(), macos.system.Mac.tap_callback(), live)
+    if port == 0 { return false }
+    let source = macos.system.Mac.tap_source(0, port, 0)
+    if source == 0 {
+        macos.system.Mac.port_invalidate(port)
+        macos.system.Mac.release(port)
+        return false
+    }
+    macos.system.set_word(live, PORT, port)
+    macos.system.set_word(live, SOURCE, source)
+    add_source(source)
+    macos.system.Mac.tap_enable(port, true)
+    true
+}
+
+priv fn live_open(bindings: Bindings) -> Tap needs { macos.system.Mac } fails { Error } {
+    let live = live_new()
+    live_publish(live, bindings)
+    if !live_start(live) {
+        live_free(live)
+        if macos.system.Mac.is_trusted() == 0 { fail .NotPermitted }
+        fail .TapFailed
+    }
+    Tap { id: live }
+}
+
+/// Runs the main run loop until something is queued or `timeout_ns` passes.
+fn live_next(live: u64, timeout_ns: Option<u64>) -> Option<Event> needs { macos.system.Mac } fails { Error } {
+    let started = macos.system.uptime_ns()
+    loop {
+        let queued = live_take(live)
+        if queued is .Some(_) { return queued }
+        let watch = macos.system.word(live, WATCHES)
+        while watch != 0 {
+            macos.system.Mac.descriptor_enable(macos.system.word(watch, 1), READ_CALLBACK)
+            watch = macos.system.word(watch, 0)
+        }
+        let waited = macos.system.uptime_ns() - started
+        let left = match timeout_ns {
+            .Some(limit) => if limit > waited { limit - waited } else { 0 }
+            .None => 0
+        }
+        let seconds = if timeout_ns is .None { FOREVER } else { left.to_f64() / 1.0e9 }
+        let result = macos.system.Mac.loop_run(macos.system.default_mode(), seconds, 0)
+        let event = live_take(live)
+        if event is .Some(_) { return event }
+        if result == RUN_FINISHED { fail .TapFailed }
+        // Other code may stop the run loop, so keep waiting while there is time.
+        if timeout_ns is .Some(_) && left == 0 { return .None }
+    }
+}
+
+pub layer HotKeys.Live: HotKeys needs { macos.system.Mac } {
+    fn permitted() -> bool { macos.system.Mac.is_trusted() != 0 }
+    fn open(move bindings: Bindings) -> Tap fails { Error } {
+        if macos.system.Mac.is_main_thread() == 0 { fail .NotMainThread }
+        live_open(bindings)?
+    }
+    fn replace(tap: Tap, move bindings: Bindings) { live_publish(tap.id, bindings) }
+    fn watch(tap: Tap, fd: i32) fails { Error } {
+        let watched = live_watch(tap.id, fd)
+        if !watched { fail .WatchFailed }
+    }
+    fn next(tap: Tap, timeout_ns: Option<u64>) -> Option<Event> fails { Error } {
+        if macos.system.Mac.is_main_thread() == 0 { fail .NotMainThread }
+        live_next(tap.id, timeout_ns)?
+    }
+    fn close(move tap: Tap) {
+        let Tap { id } = move tap
+        live_free(id)
+    }
+}

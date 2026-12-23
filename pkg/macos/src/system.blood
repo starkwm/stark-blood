@@ -1,0 +1,96 @@
+/// The C, CoreFoundation, CoreGraphics and Objective-C calls behind the live layers. Handles C owns
+/// are plain addresses here.
+namespace macos.system
+
+/// One word, passed to C by address.
+@repr(C) @derive(Copy)
+pub struct Word { value: u64 }
+
+pub shareable extern service Mac {
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(address: u64) = "free"
+    fn load(mut to: u64, from: u64, size: u64) -> u64 = "memcpy"
+    fn store(to: u64, from: Word, size: u64) -> u64 = "memcpy"
+    fn load_symbol(mut to: u64, from: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
+    fn is_main_thread() -> i32 = "pthread_main_np"
+    fn clock_ns(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    fn is_trusted() -> u8 = "AXIsProcessTrusted"
+
+    fn release(object: u64) = "CFRelease"
+    fn string_create(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn string_compare(a: u64, b: u64, options: u64) -> i64 = "CFStringCompare"
+
+    @c_symbol("kCFRunLoopDefaultMode")
+    fn default_mode_symbol() -> std.ffi.Ptr<u64>
+    fn main_loop() -> u64 = "CFRunLoopGetMain"
+    fn loop_run(mode: u64, seconds: f64, return_after_source: u8) -> i32 = "CFRunLoopRunInMode"
+    fn loop_stop(run_loop: u64) = "CFRunLoopStop"
+    fn loop_add(run_loop: u64, source: u64, mode: u64) = "CFRunLoopAddSource"
+    fn source_invalidate(source: u64) = "CFRunLoopSourceInvalidate"
+
+    fn descriptor_create(allocator: u64, fd: i32, close_on_invalidate: u8, callback: std.ffi.CFn<fn(u64, u64, u64)>, context: u64) -> u64 = "CFFileDescriptorCreate"
+    fn descriptor_enable(descriptor: u64, callbacks: u64) = "CFFileDescriptorEnableCallBacks"
+    fn descriptor_fd(descriptor: u64) -> i32 = "CFFileDescriptorGetNativeDescriptor"
+    fn descriptor_source(allocator: u64, descriptor: u64, order: i64) -> u64 = "CFFileDescriptorCreateRunLoopSource"
+    fn descriptor_invalidate(descriptor: u64) = "CFFileDescriptorInvalidate"
+    @c_symbol("stark_macos_ready")
+    fn ready_callback() -> std.ffi.CFn<fn(u64, u64, u64)>
+
+    fn tap_create(location: u32, placement: u32, options: u32, events: u64, callback: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, context: u64) -> u64 = "CGEventTapCreate"
+    fn tap_enable(tap: u64, enable: bool) = "CGEventTapEnable"
+    fn tap_source(allocator: u64, tap: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource"
+    fn port_invalidate(port: u64) = "CFMachPortInvalidate"
+    @c_symbol("stark_macos_tap")
+    fn tap_callback() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn event_flags(event: u64) -> u64 = "CGEventGetFlags"
+    fn event_set_flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn event_field(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField"
+    fn event_create_key(source: u64, key: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+
+    fn class(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn send(object: u64, selector: u64) -> u64 = "objc_msgSend"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+}
+
+priv const UTF8: u32 = 0x0800_0100
+/// `kCFCompareNonliteral`: composed and decomposed spellings are equal.
+priv const COMPARE_NONLITERAL: u64 = 16
+/// `CLOCK_UPTIME_RAW`.
+priv const UPTIME: i32 = 8
+
+/// A `CFString` the caller releases, or 0 when `text` holds a NUL.
+pub fn cf_string(text: str) -> u64 needs { Mac } {
+    provide { std.mem.Arena } {
+        try { Mac.string_create(0, std.ffi.CStr.from_str(text)?, UTF8) } catch { std.Malformed { .. } => 0 }
+    }
+}
+
+pub fn same_string(a: u64, b: u64) -> bool needs { Mac } {
+    a != 0 && b != 0 && Mac.string_compare(a, b, COMPARE_NONLITERAL) == 0
+}
+
+/// Nanoseconds since boot, not counting sleep.
+pub fn uptime_ns() -> u64 needs { Mac } { Mac.clock_ns(UPTIME) }
+
+/// Word `index` of the C memory at `address`. This copies through C because a layer that needs
+/// `std.Unsafe` cannot be provided by another package.
+pub fn word(address: u64, index: u64) -> u64 needs { Mac } {
+    let value: u64 = 0
+    let _ = Mac.load(mut value, address + index * 8, 8)
+    value
+}
+
+pub fn set_word(address: u64, index: u64, value: u64) needs { Mac } {
+    let _ = Mac.store(address + index * 8, Word { value }, 8)
+}
+
+/// Zeroed C memory for `count` words, until `Mac.free`.
+pub fn words(count: u64) -> u64 needs { Mac } { Mac.calloc(count, 8) }
+
+pub fn default_mode() -> u64 needs { Mac } {
+    let value: u64 = 0
+    let _ = Mac.load_symbol(mut value, Mac.default_mode_symbol(), 8)
+    value
+}

@@ -1,0 +1,93 @@
+/// Tests the live matching, queue and run loop with real `CGEvent`s and descriptors. None of them
+/// creates an event tap, so they need no Accessibility permission.
+namespace macos.hotkeys
+
+const CMD_HELD: u64 = 0x100000
+
+@repr(C) @derive(Copy)
+struct Ends { reader: i32 = -1, writer: i32 = -1 }
+
+extern service Pipe {
+    fn pipe(mut ends: Ends) -> i32 = "pipe"
+    fn write(fd: i32, text: std.ffi.CStr, length: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+fn bound(id: u64, key: u16, modifiers: u32, delivery: Delivery) -> Binding {
+    Binding { id, chord: Chord { key, modifiers: macos.keys.Modifiers { bits: modifiers } }, delivery }
+}
+
+/// Whether the application sees a press of `key`.
+fn passes(live: u64, key: u16, flags: u64, ignored: bool) -> bool needs { macos.system.Mac } {
+    let event = macos.system.Mac.event_create_key(0, key, true)
+    defer macos.system.Mac.release(event)
+    macos.system.Mac.event_set_flags(event, flags)
+    live_judge(live, 10, event) { _names, _count => ignored }
+}
+
+fn hit_id(event: Option<Event>) -> u64 { if event is .Some(.Pressed(h)) { h.id } else { 0 } }
+
+test "real key events are swallowed or forwarded, first match first" {
+    provide { macos.system.Mac } {
+        let live = live_new()
+        defer live_free(live)
+        live_publish(live, Bindings { items: [bound(1, 0, macos.keys.CMD, .Swallow), bound(2, 0, macos.keys.CMD, .Forward), bound(3, 1, 0, .Forward)] })
+        assert !passes(live, 0, CMD_HELD, false)
+        assert passes(live, 1, 0, false)
+        assert passes(live, 2, 0, false)
+        assert hit_id(live_take(live)) == 1
+        assert hit_id(live_take(live)) == 3
+        assert live_take(live) is .None
+    }
+}
+
+test "an ignored application keeps its keys, and publishing drops old bindings" {
+    provide { macos.system.Mac } {
+        let live = live_new()
+        defer live_free(live)
+        live_publish(live, Bindings { items: [bound(1, 0, 0, .Swallow)], ignored_apps: ["Terminal"] })
+        assert passes(live, 0, 0, true)
+        assert live_take(live) is .None
+        live_publish(live, Bindings { items: [bound(2, 1, 0, .Swallow)] })
+        assert passes(live, 0, 0, true)
+        assert !passes(live, 1, 0, true)
+    }
+}
+
+test "a full queue passes keys on and keeps the earlier hits in order" {
+    provide { macos.system.Mac } {
+        let live = live_new()
+        defer live_free(live)
+        live_publish(live, Bindings { items: [bound(1, 0, 0, .Swallow), bound(2, 1, 0, .Swallow)] })
+        assert !passes(live, 0, 0, false)
+        assert hit_id(live_take(live)) == 1
+        for _ in 0u64..64 { assert !passes(live, 1, 0, false) }
+        assert passes(live, 0, 0, false)
+        for _ in 0u64..64 { assert hit_id(live_take(live)) == 2 }
+        assert live_take(live) is .None
+    }
+}
+
+test "a disabled tap reports a restart" {
+    provide { macos.system.Mac } {
+        let live = live_new()
+        defer live_free(live)
+        assert live_judge(live, 0xFFFF_FFFE, 0) { _names, _count => false }
+        assert live_take(live) == .Some(.Restarted)
+    }
+}
+
+test "a watched descriptor wakes the run loop until it is read" {
+    provide { macos.system.Mac, Pipe } {
+        let ends = Ends {}
+        assert Pipe.pipe(mut ends) == 0
+        let live = live_new()
+        assert live_watch(live, ends.reader)
+        assert live_next(live, .Some(1_000_000))? is .None
+        assert Pipe.write(ends.writer, c"x", 1) == 1
+        assert live_next(live, .Some(5_000_000_000))? == .Some(.Ready(ends.reader))
+        assert live_next(live, .Some(5_000_000_000))? == .Some(.Ready(ends.reader))
+        live_free(live)
+        assert Pipe.close(ends.reader) == 0 && Pipe.close(ends.writer) == 0
+    }
+}

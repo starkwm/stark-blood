@@ -1,0 +1,7 @@
+/// Prints each press of a global shortcut.
+Package {
+    name: "listen"
+    src: "src"
+    entry: "listen.main"
+    deps: [Dep { name: "macos", allow_ffi: true }]
+}

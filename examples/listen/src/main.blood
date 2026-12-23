@@ -1,0 +1,30 @@
+/// Swallows Control-Option-Command-F20 and prints each press. Stops after 30 quiet seconds.
+namespace listen
+
+priv const F20: u16 = 90
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, macos.hotkeys.HotKeys.Live, macos.system.Mac } {
+        try { run()?; 0 } catch {
+            macos.hotkeys.Error.NotPermitted => {
+                std.sys.Stdio.eprintln("Allow this program in System Settings > Privacy & Security > Accessibility.")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("listen failed: ${e}")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() needs { macos.hotkeys.HotKeys, std.sys.Stdio } fails { macos.hotkeys.Error } {
+    let modifiers = macos.keys.Modifiers { bits: macos.keys.CTRL | macos.keys.ALT | macos.keys.CMD }
+    let binding = macos.hotkeys.Binding { id: 1, chord: macos.hotkeys.Chord { key: F20, modifiers } }
+    let tap = macos.hotkeys.HotKeys.open(macos.hotkeys.Bindings { items: [binding] })?
+    defer macos.hotkeys.HotKeys.close(move tap)
+    std.sys.Stdio.eprintln("Listening for Control-Option-Command-F20.")
+    while macos.hotkeys.HotKeys.next(tap, .Some(30_000_000_000))? is .Some(event) {
+        std.sys.Stdio.eprintln("${event}")
+    }
+}
