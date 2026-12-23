@@ -12,3 +12,19 @@ test "the current layout types letters, and its names find keys that type the sa
         }
     }
 }
+
+test "changes that arrive together are reported once, and closing the loop stops observing" {
+    provide { macos.system.Mac } {
+        let state = macos.loop.state_new()
+        start(state)
+        start(state)
+        on_change(0, state, 0, 0, 0)
+        on_change(0, state, 0, 0, 0)
+        assert macos.loop.take(state) == .Some(.LayoutChanged)
+        assert macos.loop.take(state) == .None
+        stop(state)
+        assert macos.system.word(state, macos.loop.LAYOUT_OBSERVED) == 0
+        start(state)
+        macos.loop.state_free(state)
+    }
+}

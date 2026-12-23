@@ -14,6 +14,6 @@ cd "$work"
 cd listen
 cp "$root/examples/listen/src/main.blood" main.blood
 "$blood" pkg add "file://$root" --name=macos --path=pkg/macos --rev="$rev" \
-  --allow-ffi --allow-callback stark_macos_app_changed --allow-callback stark_macos_ready --allow-callback stark_macos_tap
+  --allow-ffi --allow-callback stark_macos_app_changed --allow-callback stark_macos_layout_changed --allow-callback stark_macos_ready --allow-callback stark_macos_tap
 "$blood" pkg lock
 "$blood" build listen.main -o listen

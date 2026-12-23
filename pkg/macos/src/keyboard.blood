@@ -1,7 +1,7 @@
 /// Key names, and the characters the keyboard layout puts on each key.
 namespace macos.keyboard
 
-/// The characters of one keyboard layout, read at one moment.
+/// The characters of one keyboard layout. It does not follow later changes.
 @derive(Eq, Show)
 pub struct Layout { priv keys: Vec<Typed> }
 
@@ -29,6 +29,10 @@ pub enum NameError {
 pub service Keyboard {
     /// The current layout, or the last one that types ASCII when the current one does not.
     fn layout() -> Layout fails { Error }
+    /// Sends `LayoutChanged` to the loop when the user picks another input source.
+    fn observe_layout(l: macos.loop.Loop)
+    /// Stops sending it. One that is already waiting still arrives.
+    fn unobserve_layout(l: macos.loop.Loop)
 }
 
 /// When several keys type the same text, the first one is used.

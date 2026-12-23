@@ -31,6 +31,7 @@ priv struct State {
     apps: Vec<macos.apps.App> = []
     front: Option<macos.apps.App> = .None
     observing: bool = false
+    observing_layout: bool = false
     watched: Vec<i32> = []
     timers: Vec<Timer> = []
     now: u64 = 0
@@ -55,6 +56,7 @@ priv fn close_in(mut s: State) {
     s.events.clear()
     s.bindings = .None
     s.observing = false
+    s.observing_layout = false
     s.watched.clear()
     s.timers.clear()
 }
@@ -91,6 +93,13 @@ priv fn quit_in(mut s: State, pid: i32) {
     let was_front = if s.front is .Some(f) { f.pid == pid } else { false }
     if was_front { s.front = .None }
     if s.observing { s.events.push(.App(.Quit(app.clone()))) }
+}
+
+priv fn set_layout_in(mut s: State, move layout: macos.keyboard.Layout) {
+    s.layout = move layout
+    if !s.observing_layout { return }
+    s.events.retain { e => e != .LayoutChanged }
+    s.events.push(.LayoutChanged)
 }
 
 priv fn cancel_in(mut s: State, id: u64) {
@@ -176,7 +185,15 @@ pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, maco
         state.with_mutex { mut s => s.observing = false }
     }
     fn layout() -> macos.keyboard.Layout { state.with_mutex { mut s => s.layout.clone() } }
-    fn set_layout(move layout: macos.keyboard.Layout) { state.with_mutex { mut s => s.layout = move layout } }
+    fn observe_layout(l: macos.loop.Loop) {
+        let _ = l.id
+        state.with_mutex { mut s => s.observing_layout = true }
+    }
+    fn unobserve_layout(l: macos.loop.Loop) {
+        let _ = l.id
+        state.with_mutex { mut s => s.observing_layout = false }
+    }
+    fn set_layout(move layout: macos.keyboard.Layout) { state.with_mutex { mut s => set_layout_in(mut s, move layout) } }
     fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery { state.with_mutex { mut s => press_in(mut s, chord) } }
     fn activate(app: macos.apps.App) { state.with_mutex { mut s => activate_in(mut s, app) } }
     fn quit(pid: i32) { state.with_mutex { mut s => quit_in(mut s, pid) } }

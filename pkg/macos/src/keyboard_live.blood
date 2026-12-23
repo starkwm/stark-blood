@@ -4,6 +4,8 @@ namespace macos.keyboard
 priv const ACTION_DISPLAY: u16 = 3
 /// `kUCKeyTranslateNoDeadKeysMask`: a key that starts an accent types the accent itself.
 priv const NO_DEAD_KEYS: u32 = 1
+/// `CFNotificationSuspensionBehaviorDeliverImmediately`.
+priv const DELIVER_IMMEDIATELY: i64 = 4
 /// UTF-16 units one key can type.
 priv const CAPACITY: u64 = 256
 
@@ -40,6 +42,32 @@ fn read_layout() -> Option<Layout> needs { macos.system.Mac } {
     if keys.is_empty() { .None } else { .Some(Layout.new(move keys)) }
 }
 
+priv fn change_name() -> u64 needs { macos.system.Mac } {
+    let name: u64 = 0
+    let _ = macos.system.Mac.load_symbol(mut name, macos.system.Mac.layout_changed_symbol(), 8)
+    name
+}
+
+/// `CFNotificationCallback`. macOS can send several for one change, so only the last one waits.
+@c_fn("stark_macos_layout_changed")
+priv fn on_change(_center: u64, state: u64, _name: u64, _object: u64, _info: u64) needs { macos.system.Mac } {
+    macos.loop.forget(state, macos.loop.LAYOUT, 0)
+    macos.loop.enqueue(state, macos.loop.LAYOUT, 0, 0, 0)
+}
+
+fn start(state: u64) needs { macos.system.Mac } {
+    if macos.system.word(state, macos.loop.LAYOUT_OBSERVED) != 0 { return }
+    macos.system.set_word(state, macos.loop.LAYOUT_OBSERVED, 1)
+    macos.system.Mac.center_add(macos.system.Mac.distributed_center(), state, macos.system.Mac.layout_changed_callback(), change_name(), 0, DELIVER_IMMEDIATELY)
+}
+
+/// Removes the observer, if there is one.
+fn stop(state: u64) needs { macos.system.Mac } {
+    if macos.system.word(state, macos.loop.LAYOUT_OBSERVED) == 0 { return }
+    macos.system.Mac.center_remove(macos.system.Mac.distributed_center(), state, change_name(), 0)
+    macos.system.set_word(state, macos.loop.LAYOUT_OBSERVED, 0)
+}
+
 priv fn lowercase(text: str) -> str {
     let lower: str = ""
     for c in text.chars() { std.text.push_char(mut lower, std.text.lower_char(std.text.Char(c))) }
@@ -54,4 +82,6 @@ pub layer Keyboard.Live: Keyboard needs { macos.system.Mac } {
         let .Some(layout) = read_layout() else { fail .NoLayout }
         layout
     }
+    fn observe_layout(l: macos.loop.Loop) { start(l.id) }
+    fn unobserve_layout(l: macos.loop.Loop) { stop(l.id) }
 }
