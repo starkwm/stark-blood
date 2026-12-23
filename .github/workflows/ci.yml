@@ -12,7 +12,7 @@ permissions:
 jobs:
   lint-and-test:
     name: Lint and test
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v6
       - name: Install Blood
