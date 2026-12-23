@@ -1,0 +1,19 @@
+# Testing
+
+[Documentation index](index.md)
+
+`macos.fake.Mac` provides `MainLoop`, `HotKeys` and `Apps` from memory. It needs no permission or desktop, and each `provide` starts a new Mac.
+
+Use `macos.fake.Control` to make things happen:
+
+| Call | Effect |
+| --- | --- |
+| `press(chord)` | Presses a key, and returns whether the application would see it. |
+| `activate(app)` | Brings an application to the front, launching it if needed. |
+| `quit(pid)` | Quits an application. |
+| `advance(ns)` | Moves time forward and fires the timers that are due. |
+| `ready(fd)` | Makes a watched descriptor readable once. |
+| `permit(allowed)` | Grants or removes Accessibility permission. |
+| `interrupt()` | Acts as if macOS had turned the event tap off. |
+
+`next` never waits. It returns `.None` when nothing has happened, even without a timeout, so a loop over `next` ends once it has handled every event.
