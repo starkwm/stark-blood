@@ -1,0 +1,95 @@
+/// Modifier keys as a bit set, and how a binding's modifiers match an event's.
+namespace macos.keys
+
+@derive(Copy, Eq, Show)
+pub struct Modifiers { pub bits: u32 }
+
+pub const ALT: u32 = 1
+pub const LALT: u32 = 2
+pub const RALT: u32 = 4
+pub const SHIFT: u32 = 8
+pub const LSHIFT: u32 = 16
+pub const RSHIFT: u32 = 32
+pub const CMD: u32 = 64
+pub const LCMD: u32 = 128
+pub const RCMD: u32 = 256
+pub const CTRL: u32 = 512
+pub const LCTRL: u32 = 1024
+pub const RCTRL: u32 = 2048
+pub const FN: u32 = 4096
+
+priv const MASK_SECONDARY_FN: u64 = 0x800000
+
+/// One modifier that has a left and a right key: its bits here, then its `CGEventFlags` bits.
+@derive(Copy)
+priv struct Side { generic: u32, left: u32, right: u32, mask: u64, left_mask: u64, right_mask: u64 }
+
+priv fn side(index: u64) -> Side {
+    match index {
+        0 => Side { generic: ALT, left: LALT, right: RALT, mask: 0x80000, left_mask: 0x20, right_mask: 0x40 }
+        1 => Side { generic: CMD, left: LCMD, right: RCMD, mask: 0x100000, left_mask: 0x08, right_mask: 0x10 }
+        2 => Side { generic: CTRL, left: LCTRL, right: RCTRL, mask: 0x40000, left_mask: 0x01, right_mask: 0x2000 }
+        _ => Side { generic: SHIFT, left: LSHIFT, right: RSHIFT, mask: 0x20000, left_mask: 0x02, right_mask: 0x04 }
+    }
+}
+
+pub fn Modifiers.none() -> Modifiers { Modifiers { bits: 0 } }
+
+pub fn Modifiers.has(m: Modifiers, bit: u32) -> bool { m.bits & bit != 0 }
+
+pub fn Modifiers.with(m: Modifiers, other: Modifiers) -> Modifiers { Modifiers { bits: m.bits | other.bits } }
+
+/// The modifier a configuration calls `name`.
+pub fn Modifiers.named(name: str) -> Option<Modifiers> {
+    let bits: u32 = match name {
+        "alt" | "opt" => ALT
+        "lalt" | "lopt" => LALT
+        "ralt" | "ropt" => RALT
+        "cmd" => CMD
+        "lcmd" => LCMD
+        "rcmd" => RCMD
+        "ctrl" => CTRL
+        "lctrl" => LCTRL
+        "rctrl" => RCTRL
+        "shift" => SHIFT
+        "lshift" => LSHIFT
+        "rshift" => RSHIFT
+        "fn" => FN
+        "meh" => ALT | CTRL | SHIFT
+        "hyper" => ALT | CMD | CTRL | SHIFT
+        _ => 0
+    }
+    if bits == 0 { .None } else { .Some(Modifiers { bits }) }
+}
+
+/// The modifiers held in `flags`, a `CGEventFlags` word.
+pub fn Modifiers.from_event(flags: u64) -> Modifiers {
+    let bits: u32 = if flags & MASK_SECONDARY_FN != 0 { FN } else { 0 }
+    for i in 0u64..4 {
+        let s = side(i)
+        if flags & s.mask != 0 {
+            let left = flags & s.left_mask != 0
+            let right = flags & s.right_mask != 0
+            if left { bits = bits | s.left }
+            if right { bits = bits | s.right }
+            if !left && !right { bits = bits | s.generic }
+        }
+    }
+    Modifiers { bits }
+}
+
+/// Whether an event holding `held` satisfies `binding`. A generic modifier accepts either side.
+pub fn Modifiers.matches(binding: Modifiers, held: Modifiers) -> bool {
+    for i in 0u64..4 {
+        let s = side(i)
+        let ok = if binding.has(s.generic) {
+            held.has(s.left) || held.has(s.right) || held.has(s.generic)
+        } else {
+            binding.has(s.left) == held.has(s.left)
+                && binding.has(s.right) == held.has(s.right)
+                && !held.has(s.generic)
+        }
+        if !ok { return false }
+    }
+    binding.has(FN) == held.has(FN)
+}

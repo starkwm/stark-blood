@@ -1,0 +1,68 @@
+/// A keyboard for tests: no event tap, run loop or Accessibility permission.
+namespace macos.hotkeys
+
+pub service Keyboard {
+    /// Presses a key and returns what the frontmost application would see.
+    fn press(chord: Chord) -> Delivery
+    fn focus(app: str)
+    fn permit(allowed: bool)
+    /// Acts as if macOS had disabled the tap.
+    fn interrupt()
+    /// Makes a watched descriptor readable once. Ignored unless it is watched.
+    fn ready(fd: i32)
+}
+
+priv struct Fake {
+    bindings: Bindings
+    events: Vec<Event> = []
+    app: str = ""
+    allowed: bool = true
+    open: bool = false
+    watched: Vec<i32> = []
+}
+
+priv fn fake_press(mut f: Fake, chord: Chord) -> Delivery {
+    if !f.open { return .Forward }
+    if f.bindings.ignored_apps.contains(f.app) { return .Forward }
+    for i in 0..f.bindings.items.len() {
+        let b = f.bindings.items[i]
+        if b.chord.accepts(chord) {
+            f.events.push(.Pressed(Hit { id: b.id, chord }))
+            return b.delivery
+        }
+    }
+    .Forward
+}
+
+pub layer HotKeys.Test: HotKeys, Keyboard {
+    let state: std.sync.Shared<std.sync.Mutex<Fake>> =
+        std.sync.Shared.new_mutex<Fake>(Fake { bindings: Bindings {} })
+    fn permitted() -> bool { state.with_mutex { mut f => f.allowed } }
+    fn open(move bindings: Bindings) -> Tap fails { Error } {
+        if !state.with_mutex({ mut f => f.allowed }) { fail .NotPermitted }
+        state.with_mutex { mut f => f.bindings = move bindings; f.open = true }
+        Tap { id: 1 }
+    }
+    fn replace(tap: Tap, move bindings: Bindings) {
+        let _ = tap.id
+        state.with_mutex { mut f => f.bindings = move bindings }
+    }
+    fn watch(tap: Tap, fd: i32) {
+        let _ = tap.id
+        state.with_mutex { mut f => f.watched.push(fd) }
+    }
+    fn next(tap: Tap, timeout_ns: Option<u64>) -> Option<Event> {
+        let _ = tap.id
+        let _ = timeout_ns
+        state.with_mutex { mut f => try { Option.Some(f.events.remove(0)?) } catch { std.NotFound { .. } => Option<Event>.None } }
+    }
+    fn close(move tap: Tap) {
+        let Tap { id: _ } = move tap
+        state.with_mutex { mut f => f.open = false; f.watched.clear() }
+    }
+    fn press(chord: Chord) -> Delivery { state.with_mutex { mut f => fake_press(mut f, chord) } }
+    fn focus(app: str) { state.with_mutex { mut f => f.app = app.clone() } }
+    fn permit(allowed: bool) { state.with_mutex { mut f => f.allowed = allowed } }
+    fn interrupt() { state.with_mutex { mut f => f.events.push(.Restarted) } }
+    fn ready(fd: i32) { state.with_mutex { mut f => if f.watched.contains(fd) { f.events.push(.Ready(fd)) } } }
+}

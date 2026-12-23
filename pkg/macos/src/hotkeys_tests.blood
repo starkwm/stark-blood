@@ -1,0 +1,61 @@
+namespace macos.hotkeys
+
+fn chord(key: u16, bits: u32) -> Chord { Chord { key, modifiers: macos.keys.Modifiers { bits } } }
+
+test "a swallowed binding reports a hit and hides the key" {
+    provide { HotKeys.Test } {
+        let tap = HotKeys.open(Bindings { items: [Binding { id: 7, chord: chord(0, macos.keys.CMD) }] })?
+        defer HotKeys.close(move tap)
+        assert Keyboard.press(chord(0, macos.keys.LCMD)) == .Swallow
+        assert Keyboard.press(chord(1, macos.keys.LCMD)) == .Forward
+        assert HotKeys.next(tap, .Some(0))? == .Some(.Pressed(Hit { id: 7, chord: chord(0, macos.keys.LCMD) }))
+        assert HotKeys.next(tap, .Some(0))? is .None
+    }
+}
+
+test "an ignored application keeps its keys" {
+    provide { HotKeys.Test } {
+        let tap = HotKeys.open(Bindings { items: [Binding { id: 1, chord: chord(0, 0) }], ignored_apps: ["Terminal"] })?
+        defer HotKeys.close(move tap)
+        Keyboard.focus("Terminal")
+        assert Keyboard.press(chord(0, 0)) == .Forward
+        assert HotKeys.next(tap, .Some(0))? is .None
+    }
+}
+
+test "replace swaps every binding" {
+    provide { HotKeys.Test } {
+        let tap = HotKeys.open(Bindings { items: [Binding { id: 1, chord: chord(0, 0) }] })?
+        defer HotKeys.close(move tap)
+        HotKeys.replace(tap, Bindings { items: [Binding { id: 2, chord: chord(1, 0), delivery: .Forward }] })
+        assert Keyboard.press(chord(0, 0)) == .Forward
+        assert Keyboard.press(chord(1, 0)) == .Forward
+        assert HotKeys.next(tap, .Some(0))? == .Some(.Pressed(Hit { id: 2, chord: chord(1, 0) }))
+    }
+}
+
+test "opening without permission fails" {
+    provide { HotKeys.Test } {
+        Keyboard.permit(false)
+        let refused = try {
+            let tap = HotKeys.open(Bindings {})?
+            HotKeys.close(move tap)
+            false
+        } catch { Error.NotPermitted => true, Error.NotMainThread | Error.TapFailed | Error.WatchFailed => false }
+        assert refused
+    }
+}
+
+test "watched descriptors and restarts arrive in order" {
+    provide { HotKeys.Test } {
+        let tap = HotKeys.open(Bindings {})?
+        defer HotKeys.close(move tap)
+        HotKeys.watch(tap, 5)?
+        Keyboard.ready(4)
+        Keyboard.ready(5)
+        Keyboard.interrupt()
+        assert HotKeys.next(tap, .None)? == .Some(.Ready(5))
+        assert HotKeys.next(tap, .None)? == .Some(.Restarted)
+        assert HotKeys.next(tap, .Some(0))? is .None
+    }
+}

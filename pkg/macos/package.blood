@@ -1,0 +1,26 @@
+/// Typed macOS system services, each with a test layer.
+Package {
+    name: "macos"
+    version: "0.0.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "stark_macos_*",
+            "AXIsProcessTrusted",
+            "CF*",
+            "CGEvent*",
+            "kCFRunLoopDefaultMode",
+            "objc_*",
+            "sel_registerName",
+            "calloc",
+            "clock_gettime_nsec_np",
+            "close",
+            "free",
+            "memcpy",
+            "pipe",
+            "pthread_main_np",
+            "write",
+        ]
+        macos: Link { frameworks: ["AppKit", "ApplicationServices", "CoreFoundation", "CoreGraphics"] }
+    }
+}

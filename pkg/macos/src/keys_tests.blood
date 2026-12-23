@@ -1,0 +1,40 @@
+namespace macos.keys
+
+fn mods(b: u32) -> Modifiers { Modifiers { bits: b } }
+
+test "event flags map to sided modifiers, or generic ones when no side is given" {
+    assert Modifiers.from_event(0) == mods(0)
+    assert Modifiers.from_event(0x20000) == mods(SHIFT)
+    assert Modifiers.from_event(0x800000) == mods(FN)
+    assert Modifiers.from_event(0x80000 | 0x20) == mods(LALT)
+    assert Modifiers.from_event(0x80000 | 0x40) == mods(RALT)
+    assert Modifiers.from_event(0x100000 | 0x08) == mods(LCMD)
+    assert Modifiers.from_event(0x100000 | 0x10) == mods(RCMD)
+    assert Modifiers.from_event(0x40000 | 0x01) == mods(LCTRL)
+    assert Modifiers.from_event(0x40000 | 0x2000) == mods(RCTRL)
+    assert Modifiers.from_event(0x20000 | 0x02) == mods(LSHIFT)
+    assert Modifiers.from_event(0x20000 | 0x04) == mods(RSHIFT)
+    assert Modifiers.from_event(0x80000 | 0x100000 | 0x60 | 0x08) == mods(LALT | RALT | LCMD)
+}
+
+test "a side bit without its modifier bit is ignored" {
+    assert Modifiers.from_event(0x20) == mods(0)
+}
+
+test "a generic modifier accepts either side, a sided one only its own" {
+    for (any, left, right) in [(ALT, LALT, RALT), (CMD, LCMD, RCMD), (CTRL, LCTRL, RCTRL), (SHIFT, LSHIFT, RSHIFT)] {
+        assert mods(any).matches(mods(left)) && mods(any).matches(mods(right))
+        assert mods(any).matches(mods(any)) && mods(any).matches(mods(left | right))
+        assert mods(left).matches(mods(left)) && mods(right).matches(mods(right))
+        assert !mods(left).matches(mods(right)) && !mods(left).matches(mods(any))
+        assert !mods(left).matches(mods(left | right)) && !mods(left | right).matches(mods(left))
+        assert !mods(any).matches(mods(0)) && !mods(0).matches(mods(any))
+    }
+}
+
+test "extra modifiers and fn prevent a match" {
+    assert mods(ALT | CMD | CTRL | SHIFT).matches(mods(LALT | RCMD | LCTRL | RSHIFT))
+    assert !mods(CMD).matches(mods(CMD | SHIFT))
+    assert !mods(CMD | FN).matches(mods(CMD)) && !mods(CMD).matches(mods(CMD | FN))
+    assert mods(FN).matches(mods(FN))
+}
