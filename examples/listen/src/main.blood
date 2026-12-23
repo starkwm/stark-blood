@@ -1,5 +1,5 @@
-/// Swallows Control-Option-Command-K and prints each press, with application switches and layout
-/// changes. Stops after 30 quiet seconds.
+/// Prints the running applications, then swallows Control-Option-Command-K and prints each press, with
+/// application switches and layout changes. Stops after 30 quiet seconds.
 namespace listen
 
 priv const SHORTCUT: str = "ctrl+opt+cmd+k"
@@ -40,11 +40,20 @@ priv fn run() needs { macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.App
     defer macos.loop.MainLoop.close(move l)
     bind(l)?
     macos.apps.Apps.observe(l)?
+    print_apps()
     macos.keyboard.Keyboard.observe_layout(l)
     while macos.loop.MainLoop.next(l, .Some(30_000_000_000))? is .Some(event) {
         std.sys.Stdio.eprintln("${event}")
         if event == .LayoutChanged { bind(l)? }
     }
+}
+
+/// Prints the applications in the Dock, and the one in front.
+priv fn print_apps() needs { macos.apps.Apps, std.sys.Stdio } {
+    for app in macos.apps.Apps.running() {
+        if app.kind == .Regular { std.sys.Stdio.eprintln("Running: ${app.name}") }
+    }
+    if macos.apps.Apps.frontmost() is .Some(app) { std.sys.Stdio.eprintln("In front: ${app.name}") }
 }
 
 /// Binds the shortcut to the key that types K on the current layout.
