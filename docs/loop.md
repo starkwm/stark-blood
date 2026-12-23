@@ -14,7 +14,7 @@
 | `unwatch(l, fd)` | Stops watching, and drops any waiting event. Call it before closing `fd`. |
 | `after(l, id, delay_ns)` | Fires a timer once. Reusing an id restarts its timer. |
 | `cancel(l, id)` | Stops a timer, and drops its event if it already fired. |
-| `close(l)` | Stops every source, including hotkeys and application changes. |
+| `close(l)` | Stops every source, including hotkeys, application changes and layout changes. |
 
 One loop can be open at a time. Make every call on the main thread: `open` and `next` fail elsewhere, and the others do not check.
 
@@ -25,6 +25,7 @@ One loop can be open at a time. Make every call on the main thread: `open` and `
 | `Hotkey(Hit)` | A [bound key](hotkeys.md) was pressed. |
 | `HotkeysRestarted` | macOS turned the event tap off and it was turned back on. Keys may have been missed. |
 | `App(Change)` | An [application](apps.md) launched, quit or came to the front. |
+| `LayoutChanged` | The [keyboard layout](keyboard.md) may have changed. |
 | `Ready(fd)` | A watched descriptor is readable. This repeats until you read it. |
 | `Timer(id)` | A timer fired. |
 

@@ -2,7 +2,7 @@
 
 [Documentation index](index.md)
 
-`macos.fake.Mac` provides `MainLoop`, `HotKeys` and `Apps` from memory. It needs no permission or desktop, and each `provide` starts a new Mac.
+`macos.fake.Mac` provides `MainLoop`, `HotKeys`, `Apps` and `Keyboard` from memory. It needs no permission or desktop, and each `provide` starts a new Mac.
 
 Use `macos.fake.Control` to make things happen:
 
@@ -12,6 +12,7 @@ Use `macos.fake.Control` to make things happen:
 | `activate(app)` | Brings an application to the front, launching it if needed. |
 | `quit(pid)` | Quits an application. |
 | `advance(ns)` | Moves time forward and fires the timers that are due. |
+| `set_layout(layout)` | Switches the keyboard layout, which starts as `macos.fake.us_layout()`. |
 | `ready(fd)` | Makes a watched descriptor readable once. |
 | `permit(allowed)` | Grants or removes Accessibility permission. |
 | `interrupt()` | Acts as if macOS had turned the event tap off. |

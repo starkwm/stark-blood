@@ -21,7 +21,7 @@ A `Binding` has an `id` you choose, a `Chord`, and a `delivery`:
 - `.Swallow` (the default) hides a matching press from other applications.
 - `.Forward` lets the frontmost application see it too.
 
-A chord's `key` is a virtual key code, which names a physical key rather than the character it types. Combine modifiers from `macos.keys` with `|`. `CMD` accepts either Command key; `LCMD` and `RCMD` accept only that side. Extra modifiers, including `FN`, prevent a match.
+A chord's `key` is a virtual key code, which names a physical key rather than the character it types. [Key names](keyboard.md) builds chords from text such as `cmd+k`. Combine modifiers from `macos.keys` with `|`. `CMD` accepts either Command key; `LCMD` and `RCMD` accept only that side. Extra modifiers, including `FN`, prevent a match.
 
 The first matching binding wins. Applications listed in `Bindings.ignored_apps`, by localized name, keep all their keys.
 
