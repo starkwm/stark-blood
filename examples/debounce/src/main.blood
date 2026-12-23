@@ -1,0 +1,59 @@
+/// Watches standard input, and reports what arrived once it has been quiet for half a second. Needs
+/// no permission. Stops at the end of the input.
+namespace debounce
+
+const STDIN: i32 = 0
+const QUIET: u64 = 1
+const QUIET_NS: u64 = 500_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, macos.Live } {
+        try { run()?; 0 } catch {
+            macos.loop.Error.NotMainThread | macos.loop.Error.AlreadyOpen | macos.loop.Error.WatchFailed | macos.loop.Error.LoopFailed => {
+                std.sys.Stdio.eprintln("The run loop failed.")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Could not read standard input.")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() needs { macos.loop.MainLoop, std.sys.Stdio } fails { macos.loop.Error, std.sys.IoError } {
+    let l = macos.loop.MainLoop.open()?
+    defer macos.loop.MainLoop.close(move l)
+    macos.loop.MainLoop.watch(l, STDIN)?
+    std.sys.Stdio.eprintln("Type some lines, then pause. Control-D stops.")
+    let pending = std.bytes.Bytes.new()
+    while macos.loop.MainLoop.next(l, .None)? is .Some(event) {
+        if !handle(l, event, mut pending)? { break }
+    }
+}
+
+/// Handles one event, and returns whether to keep going.
+fn handle(l: macos.loop.Loop, event: macos.loop.Event, mut pending: std.bytes.Bytes) -> bool needs { macos.loop.MainLoop, std.sys.Stdio } fails { std.sys.IoError } {
+    match event {
+        .Ready(_) => {
+            // `Ready` repeats until the input is read. One read never blocks here.
+            if std.sys.Stdio.read_in(mut pending)? == 0 {
+                macos.loop.MainLoop.unwatch(l, STDIN)
+                macos.loop.MainLoop.cancel(l, QUIET)
+                report(mut pending)
+                return false
+            }
+            // Starting the same timer again replaces it, so it only fires after a pause.
+            macos.loop.MainLoop.after(l, QUIET, QUIET_NS)
+        }
+        .Timer(id) if id == QUIET => report(mut pending)
+        _ => {}
+    }
+    true
+}
+
+priv fn report(mut pending: std.bytes.Bytes) needs { std.sys.Stdio } {
+    if pending.is_empty() { return }
+    std.sys.Stdio.eprintln("Quiet after ${pending.len()} bytes.")
+    pending.clear()
+}

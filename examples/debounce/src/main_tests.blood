@@ -1,0 +1,71 @@
+/// Tests the example on the fake Mac, with typed input and no real waiting.
+namespace debounce
+
+/// Standard input and error for a test.
+service Terminal {
+    /// Types `text` for the next read. A read with nothing typed is the end of input.
+    fn enter(text: str)
+    /// The lines written so far.
+    fn lines() -> Vec<str>
+}
+
+struct Screen { typed: str = "", written: Vec<str> = [] }
+
+layer FakeTerminal: std.sys.Stdio, Terminal {
+    let state: std.sync.Shared<std.sync.Mutex<Screen>> = std.sync.Shared.new_mutex<Screen>(Screen {})
+    fn read_in(mut into: std.bytes.Bytes) -> u64 {
+        let text = state.with_mutex { mut s => std.mem.replace(mut s.typed, "") }
+        into.push_str(text)
+        text.len()
+    }
+    fn write_out(_bytes: [u8]) {}
+    fn write_err_bytes(_bytes: [u8]) {}
+    fn eprintln(s: str) { state.with_mutex { mut t => t.written.push(s.clone()) } }
+    fn is_tty(_fd: i32) -> bool { false }
+    fn enter(text: str) { state.with_mutex { mut s => s.typed.push(text) } }
+    fn lines() -> Vec<str> { state.with_mutex { mut s => s.written.clone() } }
+}
+
+/// Handles every waiting event, and returns whether to keep going.
+fn drain(l: macos.loop.Loop, mut pending: std.bytes.Bytes) -> bool needs { macos.loop.MainLoop, std.sys.Stdio } fails { macos.loop.Error, std.sys.IoError } {
+    while macos.loop.MainLoop.next(l, .None)? is .Some(event) {
+        if !handle(l, event, mut pending)? { return false }
+    }
+    true
+}
+
+test "input is reported once, after it goes quiet" {
+    provide { macos.fake.Mac, FakeTerminal } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        macos.loop.MainLoop.watch(l, STDIN)?
+        let pending = std.bytes.Bytes.new()
+        for text in ["one\n", "two\n"] {
+            Terminal.enter(text)
+            macos.fake.Control.ready(STDIN)
+            assert drain(l, mut pending)?
+            macos.fake.Control.advance(QUIET_NS - 1)
+            assert drain(l, mut pending)?
+        }
+        assert Terminal.lines().is_empty()
+        macos.fake.Control.advance(1)
+        assert drain(l, mut pending)?
+        assert Terminal.lines() == ["Quiet after 8 bytes."]
+    }
+}
+
+test "the end of input reports what is left and stops" {
+    provide { macos.fake.Mac, FakeTerminal } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        macos.loop.MainLoop.watch(l, STDIN)?
+        let pending = std.bytes.Bytes.new()
+        Terminal.enter("one\n")
+        macos.fake.Control.ready(STDIN)
+        macos.fake.Control.ready(STDIN)
+        assert !drain(l, mut pending)?
+        macos.fake.Control.advance(QUIET_NS)
+        assert drain(l, mut pending)?
+        assert Terminal.lines() == ["Quiet after 4 bytes."]
+    }
+}

@@ -30,7 +30,7 @@ jobs:
         run: make lint
       - name: Test
         run: make test
-      - name: Build example
+      - name: Build examples
         run: make example
       - name: Build as an external package
         run: make external

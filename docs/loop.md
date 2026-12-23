@@ -46,6 +46,8 @@ match event {
 }
 ```
 
+The [`debounce` example](../examples/debounce/src/main.blood) is a complete program that does this with standard input.
+
 Timers do not count time while the Mac is asleep.
 
 ## Errors

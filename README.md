@@ -101,9 +101,12 @@ make test
 make external
 ```
 
-The tests do not create an event tap or need Accessibility permission. `make external` builds the example in a separate project from the last commit, because some compiler rules only apply to external packages.
+The tests do not create an event tap or need Accessibility permission. `make external` builds the `listen` example in a separate project from the last commit, because some compiler rules only apply to external packages.
 
-To try the live layers, run `make example`, then `./listen`, and press Control-Option-Command-K.
+To try the live layers, run `make example`, then either program:
+
+- [`./listen`](examples/listen/src/main.blood) prints the running applications, then hotkey presses, application switches and layout changes. Press Control-Option-Command-K. It needs Accessibility permission.
+- [`./debounce`](examples/debounce/src/main.blood) watches standard input and reports it after a pause. Type some lines, then press Control-D to stop. It needs no permission, and [its tests](examples/debounce/src/main_tests.blood) use the fake Mac.
 
 ## License
 

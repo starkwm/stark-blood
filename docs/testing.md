@@ -17,4 +17,6 @@ Use `macos.fake.Control` to make things happen:
 | `permit(allowed)` | Grants or removes Accessibility permission. |
 | `interrupt()` | Acts as if macOS had turned the event tap off. |
 
+The [`debounce` example's tests](../examples/debounce/src/main_tests.blood) use it to check how a program handles events.
+
 `next` never waits. It returns `.None` when nothing has happened, even without a timeout, so a loop over `next` ends once it has handled every event.
