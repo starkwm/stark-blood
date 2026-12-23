@@ -15,6 +15,18 @@ Blood is pre-alpha and changes without backward compatibility, so other versions
 | --- | --- |
 | [`macos`](pkg/macos) | Global hotkeys, with a test layer that needs no permission |
 
+## Installation
+
+Add the package at a commit, allowing its C calls and the two callbacks macOS makes:
+
+```sh
+blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --rev=COMMIT \
+  --allow-ffi --allow-callback stark_macos_ready --allow-callback stark_macos_tap
+blood pkg lock
+```
+
+Blood fetches packages over HTTPS and cannot sign in, so while this repository is private, clone it and use `file:///path/to/stark-blood` in place of `github:starkwm/stark-blood`.
+
 ## Usage
 
 ### Listen for a hotkey
@@ -59,7 +71,10 @@ provide { macos.hotkeys.HotKeys.Test } {
 make check
 make lint
 make test
+make external
 ```
+
+`make external` builds the example in a separate project from the last commit, which catches errors that only affect other packages.
 
 The tests do not create an event tap or need Accessibility permission.
 

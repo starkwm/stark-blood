@@ -32,3 +32,5 @@ jobs:
         run: make test
       - name: Build example
         run: make example
+      - name: Build as an external package
+        run: make external

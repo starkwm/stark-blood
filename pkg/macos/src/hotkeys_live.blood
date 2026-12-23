@@ -175,22 +175,18 @@ priv fn frontmost_is_one_of(names: u64, count: u64) -> bool needs { macos.system
 
 /// `CGEventTapCallBack`: returns the event to pass it on, or 0 to drop it.
 @c_fn("stark_macos_tap")
-priv fn on_event(_proxy: u64, kind: u32, event: u64, live: u64) -> u64 {
-    provide { macos.system.Mac } {
-        let pass = live_judge(live, kind, event) { names, count => frontmost_is_one_of(names, count) }
-        if macos.system.word(live, QUEUED) > 0 { macos.system.Mac.loop_stop(macos.system.Mac.main_loop()) }
-        if pass { event } else { 0 }
-    }
+priv fn on_event(_proxy: u64, kind: u32, event: u64, live: u64) -> u64 needs { macos.system.Mac } {
+    let pass = live_judge(live, kind, event) { names, count => frontmost_is_one_of(names, count) }
+    if macos.system.word(live, QUEUED) > 0 { macos.system.Mac.loop_stop(macos.system.Mac.main_loop()) }
+    if pass { event } else { 0 }
 }
 
 /// `CFFileDescriptorCallBack`: fires once each time `live_next` enables it.
 @c_fn("stark_macos_ready")
-priv fn on_ready(descriptor: u64, _callbacks: u64, live: u64) {
-    provide { macos.system.Mac } {
-        let fd = macos.system.Mac.descriptor_fd(descriptor)
-        let _ = enqueue(live, [READY, fd.to_u64(), 0, 0])
-        macos.system.Mac.loop_stop(macos.system.Mac.main_loop())
-    }
+priv fn on_ready(descriptor: u64, _callbacks: u64, live: u64) needs { macos.system.Mac } {
+    let fd = macos.system.Mac.descriptor_fd(descriptor)
+    let _ = enqueue(live, [READY, fd.to_u64(), 0, 0])
+    macos.system.Mac.loop_stop(macos.system.Mac.main_loop())
 }
 
 priv fn add_source(source: u64) needs { macos.system.Mac } {
