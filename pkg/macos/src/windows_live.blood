@@ -6,14 +6,21 @@ priv const EXCLUDE_DESKTOP: u32 = 16
 priv const NUMBER_SINT32: i64 = 3
 priv const NUMBER_SINT64: i64 = 4
 
+/// Converts a `CFNumber` `kCGWindowNumber` value (signed 32-bit or unsigned 32-bit in `i64`)
+/// to a non-zero `CGWindowID`, preserving bit 31 when sign-extended from `kCFNumberSInt32Type`.
+priv fn decode_window_id(raw: i64) -> Option<u32> {
+    if raw == 0 || raw < -2_147_483_648 || raw > 4_294_967_295 { return .None }
+    let id = if raw < 0 { (raw + 4_294_967_296).to_u32() } else { raw.to_u32() }
+    if id == 0 { .None } else { .Some(id) }
+}
+
 priv fn dict_u32(dict: u64, key: u64, number_type: u64) -> Option<u32> needs { macos.system.Mac } {
     if key == 0 { return .None }
     let value = macos.system.Mac.dict_value(dict, key)
     if value == 0 || macos.system.Mac.type_id(value) != number_type { return .None }
     let raw: i64 = 0
     if macos.system.Mac.number_get_i64(value, NUMBER_SINT64, mut raw) == 0 { return .None }
-    if raw <= 0 || raw > 0xFFFF_FFFF { return .None }
-    .Some(raw.to_u32())
+    decode_window_id(raw)
 }
 
 priv fn dict_i32(dict: u64, key: u64, number_type: u64) -> Option<i32> needs { macos.system.Mac } {

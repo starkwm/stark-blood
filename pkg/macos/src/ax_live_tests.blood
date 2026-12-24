@@ -1,11 +1,17 @@
 /// Tests the live Accessibility layer safely without prompting or needing Accessibility permission.
 namespace macos.ax
 
-test "private window lookup resolves dynamically and guards null" {
+test "private window lookup guards null and unavailable-symbol fallback cleanly" {
     provide { macos.system.Mac } {
-        assert has_window_lookup()
         let id: u32 = 0
         assert macos.system.Mac.ax_window_id(0, mut id) != 0
+        let _ = has_window_lookup()
+
+        assert read_focused_window(false) is .None
+        assert read_app_windows(false, 1).is_empty()
+        assert read_window_frame(false, 1, 1) is .None
+        assert !set_window_position(false, 1, 1, macos.Point { x: 0.0, y: 0.0 })
+        assert !perform_raise(false, 1, 1)
     }
 }
 

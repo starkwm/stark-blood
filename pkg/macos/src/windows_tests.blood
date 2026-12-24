@@ -1,0 +1,14 @@
+/// Pure unit tests for CoreGraphics window-list decoding.
+namespace macos.windows
+
+test "decode_window_id preserves high-bit signed 32-bit identifiers and rejects null or out-of-range" {
+    assert decode_window_id(0) is .None
+    assert decode_window_id(1) == .Some(1)
+    assert decode_window_id(2_147_483_647) == .Some(0x7FFF_FFFF)
+    assert decode_window_id(-1) == .Some(0xFFFF_FFFF)
+    assert decode_window_id(-2_147_483_648) == .Some(0x8000_0000)
+    assert decode_window_id(2_147_483_648) == .Some(0x8000_0000)
+    assert decode_window_id(4_294_967_295) == .Some(0xFFFF_FFFF)
+    assert decode_window_id(-2_147_483_649) is .None
+    assert decode_window_id(4_294_967_296) is .None
+}
