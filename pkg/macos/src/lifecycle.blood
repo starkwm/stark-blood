@@ -1,0 +1,74 @@
+namespace macos.lifecycle
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Hidden(i32)
+    Unhidden(i32)
+    SpaceChanged
+    WillSleep
+    DidWake
+    SessionActive
+    SessionResigned
+    DisplaysChanged
+}
+
+pub service Lifecycle {
+    fn prohibit_activation() -> bool
+    /// Automatically watches the returned descriptor until unobserve or loop close.
+    fn observe(l: macos.loop.Loop) -> i32 fails { macos.loop.Error }
+    fn drain(l: macos.loop.Loop) -> Vec<Event>
+    fn unobserve(l: macos.loop.Loop)
+}
+
+fn stop(state: u64) needs { macos.system.Mac } {
+    let slot = macos.system.word(state, macos.loop.LIFECYCLE)
+    if slot == 0 { return }
+    macos.loop.unwatch_fd(state, (slot - 1).to_i32())
+    macos.system.Mac.lifecycle_stop()
+    macos.system.set_word(state, macos.loop.LIFECYCLE, 0)
+}
+
+pub layer Lifecycle.Live: Lifecycle needs { macos.system.Mac } {
+    fn prohibit_activation() -> bool {
+        if macos.system.Mac.is_main_thread() == 0 { return false }
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        let app = macos.system.Mac.send(macos.system.Mac.class(c"NSApplication"), macos.system.Mac.selector(c"sharedApplication"))
+        macos.system.Mac.send_bool_with_u64(app, macos.system.Mac.selector(c"setActivationPolicy:"), 2) != 0
+    }
+    fn observe(l: macos.loop.Loop) -> i32 fails { macos.loop.Error } {
+        let slot = macos.system.word(l.id, macos.loop.LIFECYCLE)
+        if slot != 0 { return (slot - 1).to_i32() }
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        let fd = macos.system.Mac.lifecycle_start()
+        if fd < 0 { fail .WatchFailed }
+        if !macos.loop.watch_fd(l.id, fd) {
+            macos.system.Mac.lifecycle_stop()
+            fail .WatchFailed
+        }
+        macos.system.set_word(l.id, macos.loop.LIFECYCLE, fd.to_u64() + 1)
+        fd
+    }
+    fn drain(l: macos.loop.Loop) -> Vec<Event> {
+        let events: Vec<Event> = []
+        if macos.system.word(l.id, macos.loop.LIFECYCLE) == 0 { return events }
+        loop {
+            let pid: i32 = 0
+            let kind = macos.system.Mac.lifecycle_read(mut pid)
+            if kind < 0 { break }
+            events.push(match kind {
+                0 => .Hidden(pid)
+                1 => .Unhidden(pid)
+                2 => .SpaceChanged
+                3 => .WillSleep
+                4 => .DidWake
+                5 => .SessionActive
+                6 => .SessionResigned
+                _ => .DisplaysChanged
+            })
+        }
+        events
+    }
+    fn unobserve(l: macos.loop.Loop) { stop(l.id) }
+}

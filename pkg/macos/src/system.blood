@@ -19,6 +19,9 @@ pub struct CSize { pub width: f64, pub height: f64 }
 pub struct CRect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 
 pub shareable extern service Mac {
+    fn lifecycle_start() -> i32 = "stark_macos_lifecycle_start"
+    fn lifecycle_stop() = "stark_macos_lifecycle_stop"
+    fn lifecycle_read(mut pid: i32) -> i32 = "stark_macos_lifecycle_read"
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn free(address: u64) = "free"
     fn strlen(address: u64) -> u64 = "strlen"
