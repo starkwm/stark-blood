@@ -1,0 +1,248 @@
+/// The live kqueue file watcher.
+///
+/// Watches each symlink hop's parent directory, the closest existing ancestor directory, the
+/// target file, and (when the target is a directory) its regular files, all registered on one
+/// `kqueue` descriptor returned by `poll_fd`.
+namespace configuration.watcher
+
+priv const O_EVTONLY: i32 = 0x8000
+priv const O_CLOEXEC: i32 = 0x100_0000
+priv const EVFILT_VNODE: i16 = -4
+priv const EV_ADD: u16 = 0x0001
+priv const EV_ENABLE: u16 = 0x0004
+priv const EV_CLEAR: u16 = 0x0020
+priv const NOTE_DELETE: u32 = 0x0001
+priv const NOTE_WRITE: u32 = 0x0002
+priv const NOTE_EXTEND: u32 = 0x0004
+priv const NOTE_ATTRIB: u32 = 0x0008
+priv const NOTE_LINK: u32 = 0x0010
+priv const NOTE_RENAME: u32 = 0x0020
+priv const NOTE_REVOKE: u32 = 0x0040
+priv const VNODE_NOTES: u32 = NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_REVOKE
+priv const MAX_SYMLINK_HOPS: u64 = 40
+
+priv struct Entry {
+    path: str
+    kq: i32
+    fds: Vec<i32> = []
+}
+
+priv struct Table {
+    next_id: u64 = 1
+    entries: Map<u64, Entry> = Map.new()
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    if path.is_empty() || path == "/" || path == "." { return .None }
+    try {
+        let p = std.path.parent(path)?
+        if p.is_empty() { .Some(".") } else { .Some(move p) }
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn is_dir_followed(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn closest_existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = parent_of(path)
+    while cur is .Some(dir) {
+        if is_dir_followed(dir) { return .Some(move dir) }
+        cur = parent_of(dir)
+    }
+    .None
+}
+
+priv fn add_unique(mut targets: Vec<str>, mut seen: Set<str>, p: str) {
+    if p.is_empty() { return }
+    if seen.insert(p.clone()) { targets.push(p.clone()) }
+}
+
+priv fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Collects every path that should hold an `EVFILT_VNODE` descriptor for `raw_path`:
+/// each symlink hop's parent directory, the closest existing ancestor directory, the target
+/// itself, and (when the target is a directory) each regular file inside it.
+priv fn collect_targets(raw_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let targets: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let visited_hops: Set<str> = Set.new()
+
+    let current = if raw_path.is_empty() { "" } else { std.path.normalize(raw_path) }
+    if current.is_empty() { return targets }
+
+    let hops: u64 = 0
+    while hops <= MAX_SYMLINK_HOPS {
+        if closest_existing_ancestor(current) is .Some(ancestor) {
+            add_unique(mut targets, mut seen, ancestor)
+            // If that ancestor itself is a symlink, also watch its parent so retargeting it fires.
+            if lstat_kind(ancestor) == .Some(.Symlink) {
+                if parent_of(ancestor) is .Some(anc_parent) {
+                    add_unique(mut targets, mut seen, anc_parent)
+                }
+            }
+        }
+
+        match lstat_kind(current) {
+            .Some(.Symlink) => {
+                if !visited_hops.insert(current.clone()) { break }
+                if parent_of(current) is .Some(hop_parent) {
+                    add_unique(mut targets, mut seen, hop_parent)
+                }
+                let link_target = try {
+                    std.sys.Fs.read_link(current)?
+                } catch {
+                    std.sys.IoError { .. } => break
+                }
+                let next = if std.path.is_abs(link_target) {
+                    std.path.normalize(link_target)
+                } else {
+                    let base = parent_of(current) ?? "."
+                    std.path.normalize(std.path.join(base, link_target))
+                }
+                current = move next
+                hops += 1
+            }
+            .Some(.File) => {
+                add_unique(mut targets, mut seen, current)
+                break
+            }
+            .Some(.Dir) => {
+                add_unique(mut targets, mut seen, current)
+                let entries = try {
+                    std.sys.Fs.list(current)?
+                } catch {
+                    std.sys.IoError { .. } => []
+                }
+                for entry in entries {
+                    if entry.kind == .File {
+                        add_unique(mut targets, mut seen, std.path.join(current, entry.name))
+                    }
+                }
+                break
+            }
+            .Some(.Other) => {
+                add_unique(mut targets, mut seen, current)
+                break
+            }
+            .None => break
+        }
+    }
+
+    targets
+}
+
+priv fn open_event_only(path: str) -> i32 needs { configuration.system.Posix } {
+    provide { std.mem.Arena } {
+        try {
+            configuration.system.Posix.open(std.ffi.CStr.from_str(path)?, O_EVTONLY | O_CLOEXEC, 0)
+        } catch {
+            std.Malformed { .. } => -1
+        }
+    }
+}
+
+priv fn close_all(fds: Vec<i32>) needs { configuration.system.Posix } {
+    for fd in fds {
+        if fd >= 0 { let _ = configuration.system.Posix.close(fd) }
+    }
+}
+
+priv fn install_targets(kq: i32, path: str) -> Vec<i32> needs { configuration.system.Posix, std.sys.Fs } {
+    let targets = collect_targets(path)
+    let fds: Vec<i32> = []
+    for target in targets {
+        let fd = open_event_only(target)
+        if fd < 0 { continue }
+        let change = configuration.system.Kevent {
+            ident: fd.to_u64()
+            filter: EVFILT_VNODE
+            flags: EV_ADD | EV_ENABLE | EV_CLEAR
+            fflags: VNODE_NOTES
+        }
+        if configuration.system.Posix.kevent_register(kq, change, 1, 0, 0, 0) < 0 {
+            let _ = configuration.system.Posix.close(fd)
+        } else {
+            fds.push(fd)
+        }
+    }
+    fds
+}
+
+priv fn drain_kq(kq: i32) -> bool needs { configuration.system.Posix } {
+    let zero = configuration.system.Timespec { seconds: 0, nanoseconds: 0 }
+    let ev = configuration.system.Kevent {}
+    let saw = false
+    while configuration.system.Posix.kevent_poll(kq, 0, 0, mut ev, 1, zero) > 0 {
+        saw = true
+    }
+    saw
+}
+
+pub layer FileWatcher.Live: FileWatcher needs { configuration.system.Posix, std.sys.Fs } {
+    let table: std.sync.Shared<std.sync.Mutex<Table>> = std.sync.Shared.new_mutex<Table>(Table {})
+
+    fn open(path: str) -> Watch fails { Error } {
+        let kq = configuration.system.Posix.kqueue()
+        if kq < 0 { fail .QueueFailed }
+        let fds = install_targets(kq, path)
+        let id = table.with_mutex { mut t =>
+            let next = t.next_id
+            t.next_id += 1
+            t.entries.insert(next, Entry { path: path.clone(), kq, fds: move fds })
+            next
+        }
+        new_watch(id)
+    }
+
+    fn poll_fd(w: Watch) -> i32 {
+        table.with_mutex { mut t =>
+            if t.entries.get_view(w.id) is .Some(entry) { entry.kq } else { -1 }
+        }
+    }
+
+    fn poll(w: Watch) -> bool {
+        let kq = table.with_mutex { mut t =>
+            if t.entries.get_view(w.id) is .Some(entry) { entry.kq } else { -1 }
+        }
+        if kq < 0 { return false }
+        drain_kq(kq)
+    }
+
+    fn renew(w: Watch) {
+        let extracted: Option<(str, i32, Vec<i32>)> = table.with_mutex { mut t =>
+            if t.entries.remove(w.id) is .Some(entry) {
+                .Some((entry.path, entry.kq, entry.fds))
+            } else {
+                .None
+            }
+        }
+        let .Some((path, kq, old_fds)) = extracted else { return }
+        close_all(old_fds)
+        let new_fds = install_targets(kq, path)
+        table.with_mutex { mut t =>
+            t.entries.insert(w.id, Entry { path: move path, kq, fds: move new_fds })
+        }
+    }
+
+    fn close(move w: Watch) {
+        let id = end_watch(move w)
+        let removed = table.with_mutex { mut t => t.entries.remove(id) }
+        if removed is .Some(entry) {
+            close_all(entry.fds)
+            if entry.kq >= 0 { let _ = configuration.system.Posix.close(entry.kq) }
+        }
+    }
+}

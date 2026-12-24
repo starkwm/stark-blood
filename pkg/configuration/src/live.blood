@@ -1,0 +1,4 @@
+namespace configuration
+
+/// Every live layer. Provide it in `main` beside `std.sys.Host`.
+pub bundle Live = { configuration.system.Posix, configuration.watcher.FileWatcher.Live }

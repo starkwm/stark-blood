@@ -7,12 +7,15 @@
 - [Key names](keyboard.md): naming keys and following the keyboard layout.
 - [Applications](apps.md): running applications and their changes.
 - [Testing](testing.md): the fake Mac.
+- [Configuration](configuration.md): JSONC normalization, `kqueue` file watching, and the fake watcher.
 
 ## Layers
 
-Provide `macos.Live` in `main` for every live layer, or `macos.fake.Mac` in a test. Functions that need `MainLoop`, `HotKeys`, `Apps` or `Keyboard` work with either.
+Provide `macos.Live` in `main` for every live macOS layer, or `macos.fake.Mac` in a test. Functions that need `MainLoop`, `HotKeys`, `Apps` or `Keyboard` work with either.
 
-`macos.system` is there for the live layers to use. Do not call it directly.
+Provide `configuration.Live` in `main` beside `std.sys.Host` for the live file watcher, or `configuration.fake.Watcher` in a test. `configuration.jsonc` needs no layer.
+
+`macos.system` and `configuration.system` are there for the live layers to use. Do not call them directly.
 
 ## Memory safety
 

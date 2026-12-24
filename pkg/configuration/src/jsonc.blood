@@ -1,0 +1,182 @@
+/// Normalizes JSON with comments and trailing commas without changing byte offsets.
+namespace configuration.jsonc
+
+/// A JSONC syntax, JSON validation, or duplicate-key error.
+@derive(Eq, Show)
+pub enum Error {
+    /// A `/*` block comment was not closed before the end of input. Offset is 1-based.
+    UnterminatedBlockComment(u64)
+    /// A comma appeared at the start of input or directly after `[`, `{`, `:` or `,`. Offset is 1-based.
+    UnexpectedComma(u64)
+    /// The normalized input is not valid RFC 8259 JSON.
+    InvalidJson(std.json.Bad)
+    /// The same decoded key appeared more than once in a single JSON object.
+    DuplicateKey(str)
+}
+
+/// Replaces `//` line comments, `/* ... */` block comments (keeping `\n` and `\r`), and trailing
+/// commas before `]` or `}` with spaces (`0x20`), preserving byte offsets.
+///
+/// When `reject_duplicate_keys` is `true`, also validates strict RFC 8259 JSON and rejects
+/// duplicate object keys within each object scope.
+pub fn normalize(input: [u8], reject_duplicate_keys: bool = false) -> Vec<u8> fails { Error } {
+    let out = strip_extensions(input)?
+    if reject_duplicate_keys { reject_duplicate_keys_in(out)? }
+    out
+}
+
+/// Convenience wrapper around `normalize` for UTF-8 strings.
+pub fn normalize_str(input: str, reject_duplicate_keys: bool = false) -> str fails { Error } {
+    let raw: [u8] = input
+    let out = normalize(raw, reject_duplicate_keys)?
+    // Every replacement swaps whole ASCII tokens or full comment spans with ASCII spaces,
+    // so valid UTF-8 input always produces valid UTF-8 output.
+    std.text.from_utf8_lossy(out)
+}
+
+/// Validates strict RFC 8259 JSON via `std.json` and rejects duplicate keys within each object
+/// scope, decoding JSON string escapes so equivalent escape spellings collide.
+pub fn reject_duplicate_keys(input: [u8]) fails { Error } {
+    reject_duplicate_keys_in(input)?
+}
+
+priv fn reject_duplicate_keys_in(input: [u8]) fails { Error } {
+    let parsed = try std.json.Value.parse_bytes(input)
+    if parsed is .Err(bad) { fail .InvalidJson(bad) }
+
+    let scopes: Vec<Set<str>> = []
+    let len = input.len()
+    let index: u64 = 0
+
+    while index < len {
+        let b = input[index]
+        if b == 0x7B {
+            scopes.push(Set.new())
+        } else if b == 0x7D {
+            let _ = scopes.try_pop()
+        } else if b == 0x22 {
+            let start = index
+            index += 1
+            while index < len {
+                if input[index] == 0x5C {
+                    index += 2
+                    continue
+                }
+                if input[index] == 0x22 { break }
+                index += 1
+            }
+
+            let end = index + 1
+            let next = end
+            while next < len && is_json_ws(input[next]) { next += 1 }
+
+            if next < len && input[next] == 0x3A && !scopes.is_empty() {
+                // Decode escapes so different spellings of the same key compare equally.
+                let decoded = try std.json.decode_bytes<str>(input[start..end])
+                let key = match move decoded {
+                    .Ok(k) => k
+                    .Err(bad) => fail .InvalidJson(bad)
+                }
+                if scopes.try_pop() is .Some(scope) {
+                    let inserted = scope.insert(key.clone())
+                    scopes.push(move scope)
+                    if !inserted { fail .DuplicateKey(move key) }
+                }
+            }
+        }
+        index += 1
+    }
+}
+
+priv fn strip_extensions(input: [u8]) -> Vec<u8> fails { Error } {
+    let len = input.len()
+    let bytes = Vec.with_capacity<u8>(len)
+    for i in 0..len { bytes.push(input[i]) }
+
+    let index: u64 = 0
+    let in_string = false
+    let escaped = false
+    let previous: Option<u8> = .None
+    let trailing_comma: Option<u64> = .None
+
+    while index < len {
+        let byte = bytes[index]
+
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == 0x5C {
+                escaped = true
+            } else if byte == 0x22 {
+                in_string = false
+            }
+            index += 1
+            continue
+        }
+
+        if byte == 0x2F && index + 1 < len {
+            let next = bytes[index + 1]
+
+            if next == 0x2F {
+                while index < len && bytes[index] != 0x0A && bytes[index] != 0x0D {
+                    bytes[index] = 0x20
+                    index += 1
+                }
+                continue
+            }
+
+            if next == 0x2A {
+                let start = index
+                bytes[index] = 0x20
+                bytes[index + 1] = 0x20
+                index += 2
+
+                let closed = false
+                while index < len {
+                    if bytes[index] == 0x2A && index + 1 < len && bytes[index + 1] == 0x2F {
+                        bytes[index] = 0x20
+                        bytes[index + 1] = 0x20
+                        index += 2
+                        closed = true
+                        break
+                    }
+                    if bytes[index] != 0x0A && bytes[index] != 0x0D { bytes[index] = 0x20 }
+                    index += 1
+                }
+
+                if !closed { fail .UnterminatedBlockComment(start + 1) }
+                continue
+            }
+        }
+
+        if is_json_ws(byte) {
+            index += 1
+            continue
+        }
+
+        if byte == 0x2C {
+            // Do not turn missing values or repeated commas into valid JSON.
+            let allowed = match previous {
+                .Some(prev) => prev != 0x5B && prev != 0x7B && prev != 0x3A && prev != 0x2C
+                .None => false
+            }
+            if !allowed { fail .UnexpectedComma(index + 1) }
+            trailing_comma = .Some(index)
+        } else {
+            if (byte == 0x5D || byte == 0x7D) && trailing_comma is .Some(comma_at) {
+                bytes[comma_at] = 0x20
+            }
+            trailing_comma = .None
+        }
+
+        if byte == 0x22 { in_string = true }
+        previous = .Some(byte)
+        index += 1
+    }
+
+    bytes
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
