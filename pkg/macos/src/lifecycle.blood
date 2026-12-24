@@ -34,7 +34,9 @@ pub layer Lifecycle.Live: Lifecycle needs { macos.system.Mac } {
         let pool = macos.system.Mac.pool_push()
         defer macos.system.Mac.pool_pop(pool)
         let app = macos.system.Mac.send(macos.system.Mac.class(c"NSApplication"), macos.system.Mac.selector(c"sharedApplication"))
-        macos.system.Mac.send_bool_with_u64(app, macos.system.Mac.selector(c"setActivationPolicy:"), 2) != 0
+        // AppKit can return false when this process already has the requested policy.
+        let _ = macos.system.Mac.send_bool_with_u64(app, macos.system.Mac.selector(c"setActivationPolicy:"), 2)
+        macos.system.Mac.send(app, macos.system.Mac.selector(c"activationPolicy")) == 2
     }
     fn observe(l: macos.loop.Loop) -> i32 fails { macos.loop.Error } {
         let slot = macos.system.word(l.id, macos.loop.LIFECYCLE)
