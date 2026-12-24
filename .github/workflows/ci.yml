@@ -17,9 +17,9 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install Blood
         env:
-          BLOOD_VERSION: 0.0.19
-          # The v0.0.19 tag.
-          BLOOD_COMMIT: 2d107f137191b2c89b36998034017627a48fbf34
+          BLOOD_VERSION: 0.0.20
+          # The v0.0.20 tag.
+          BLOOD_COMMIT: aca318dd3399d2e5fd63f1c4ac201eb34419c615
         run: |
           curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
