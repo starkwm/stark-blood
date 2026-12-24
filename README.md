@@ -9,7 +9,7 @@ Blood libraries for macOS system services.
 ## Requirements
 
 - Apple silicon Mac with macOS 15 or later
-- [Blood](https://blood-lang.org) 0.0.20
+- [Blood](https://blood-lang.org) 0.0.22
 
 Tested on macOS 27. Blood is pre-alpha and changes without backward compatibility, so other versions may not work.
 
