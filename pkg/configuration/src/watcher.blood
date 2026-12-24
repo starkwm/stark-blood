@@ -1,0 +1,38 @@
+/// Watches a configuration file or directory for changes through a pollable descriptor.
+///
+/// Register `poll_fd` with `macos.loop.MainLoop.watch` to receive `.Ready(fd)` events on the main
+/// loop without background threads or callbacks. Call `poll` to drain pending events and `renew`
+/// after changes so atomic writes, first creation, and symlink retargeting stay watched.
+namespace configuration.watcher
+
+/// An open file watch. It must be closed.
+pub linear struct Watch { priv id: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The operating system refused to create the kqueue descriptor.
+    QueueFailed
+}
+
+pub service FileWatcher {
+    /// Starts watching `path`. Succeeds even if `path` or its parent directories do not exist yet.
+    fn open(path: str) -> Watch fails { Error }
+    /// The kqueue descriptor to register with `macos.loop.MainLoop.watch`.
+    /// Stays valid until `close`, including across `renew`.
+    fn poll_fd(w: Watch) -> i32
+    /// Non-blocking drain of pending filesystem events. Returns `true` if any arrived.
+    fn poll(w: Watch) -> bool
+    /// Re-opens watched descriptors for the current filesystem state so atomic write-rename,
+    /// first creation, missing parent creation, and symlink retargeting keep firing.
+    fn renew(w: Watch)
+    /// Closes every watched descriptor and the kqueue descriptor.
+    fn close(move w: Watch)
+}
+
+// Only this package's layers make and unmake watch handles.
+fn new_watch(id: u64) -> Watch { Watch { id } }
+
+fn end_watch(move w: Watch) -> u64 {
+    let Watch { id } = move w
+    id
+}

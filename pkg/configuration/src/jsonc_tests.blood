@@ -1,0 +1,142 @@
+/// Tests for JSONC normalization and duplicate-key rejection.
+namespace configuration.jsonc
+
+priv fn newline_offsets(bytes: [u8]) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    for i in 0..bytes.len() {
+        if bytes[i] == 0x0A { offsets.push(i) }
+    }
+    offsets
+}
+
+priv fn is_duplicate_key(res: Result<Vec<u8>, Error>, expected_key: str) -> bool {
+    match res {
+        .Err(.DuplicateKey(k)) => k == expected_key
+        _ => false
+    }
+}
+
+priv fn is_invalid_json(res: Result<Vec<u8>, Error>) -> bool {
+    match res {
+        .Err(.InvalidJson(_)) => true
+        _ => false
+    }
+}
+
+test "normalize preserves strings, unicode, and byte positions" {
+    let source = "{\n  /* café */ \"url\": \"https://example.com/*path*/\", // comment\n  \"text\": \"quote: \\\" // literal\", \"slash\": \"\\\\\", \"unicode\": \"日本語\", }"
+    let raw: [u8] = source
+    let result = normalize(raw)?
+
+    let val = std.json.Value.parse_bytes(result)?
+    assert val.get_view("url") is .Some(v) && v.as_str() == .Some("https://example.com/*path*/")
+    assert val.get_view("text") is .Some(v) && v.as_str() == .Some("quote: \" // literal")
+    assert val.get_view("slash") is .Some(v) && v.as_str() == .Some("\\")
+    assert val.get_view("unicode") is .Some(v) && v.as_str() == .Some("日本語")
+
+    assert result.len() == raw.len()
+    assert newline_offsets(result) == newline_offsets(raw)
+}
+
+test "normalize strips trailing commas and preserves CRLF" {
+    let source = "{\"values\":[1, {\"nested\":[true,],}, /* end */\r\n],}// EOF"
+    let normalized = normalize_str(source)?
+    let expected = "{\"values\":[1, {\"nested\":[true ] }           \r\n] }      "
+    assert normalized == expected
+}
+
+test "normalize rejects unexpected commas with 1-based byte offset" {
+    let r1 = try normalize("[,]")
+    assert r1 == .Err(.UnexpectedComma(2))
+
+    let r2 = try normalize("{,}")
+    assert r2 == .Err(.UnexpectedComma(2))
+
+    let r3 = try normalize("[1,,]")
+    assert r3 == .Err(.UnexpectedComma(4))
+
+    let r4 = try normalize("{\"x\":,}")
+    assert r4 == .Err(.UnexpectedComma(6))
+
+    let r5 = try normalize("[1,/* comment */,]", true)
+    assert r5 == .Err(.UnexpectedComma(17))
+
+    let r6 = try normalize(",1")
+    assert r6 == .Err(.UnexpectedComma(1))
+}
+
+test "normalize rejects unterminated block comments with 1-based byte offset" {
+    let r1 = try normalize("/* unfinished")
+    assert r1 == .Err(.UnterminatedBlockComment(1))
+
+    let r2 = try normalize("{} /* unfinished")
+    assert r2 == .Err(.UnterminatedBlockComment(4))
+}
+
+test "normalize with duplicate key rejection rejects invalid JSONC" {
+    let cases = [
+        "[,]",
+        "{,}",
+        "[1,,]",
+        "{\"x\":,}",
+        "[1,/* comment */,]",
+        "[1/* comment */2]",
+        "/* unfinished",
+        "{} /* unfinished",
+        "[1,] garbage",
+    ]
+    for source in cases {
+        let res = try normalize(source, true)
+        assert res.is_err()
+    }
+    assert is_invalid_json(try normalize("[1/* comment */2]", true))
+    assert is_invalid_json(try normalize("[1,] garbage", true))
+}
+
+test "normalize preserves unmodified JSON when duplicate keys are allowed" {
+    let source = "{\"key\":1,\"key\":2,\"object\":{},\"array\":[]}"
+    let raw: [u8] = source
+    let result = normalize(raw)?
+    assert result == std.bytes.of_str(source)
+    assert normalize_str(source)? == source
+}
+
+test "normalize rejects duplicate keys including escaped spellings and nested objects" {
+    assert is_duplicate_key(try normalize("{\"key\":1,\"key\":2}", true), "key")
+    assert is_duplicate_key(try normalize("{\"key\":1,\"\\u006bey\":2}", true), "key")
+    assert is_duplicate_key(try normalize("{\"nested\":[{\"key\":1,\"key\":2}]}", true), "key")
+    assert is_duplicate_key(try normalize("{\"key\":[{\"key\":1}],\"key\":2}", true), "key")
+}
+
+test "reject_duplicate_keys allows keys in separate scopes and JSON fragments" {
+    let valid_cases = [
+        "[{\"key\":1},{\"key\":2}]",
+        "{\"key\":[{\"key\":1},[{\"key\":2}]],\"other\":{\"key\":3}}",
+        "{\"]\":[{\"{\":\"}:\\\"\\\\\",\"key\":1}],\"key\":2}",
+        "true",
+        "6",
+        "null",
+        "\"text\"",
+    ]
+    for source in valid_cases {
+        reject_duplicate_keys(source)?
+    }
+}
+
+test "reject_duplicate_keys validates JSON before scanning keys" {
+    let invalid_cases = [
+        "}",
+        "[",
+        "{\"x\":}",
+        "{\"x\":\"unfinished}",
+        "{} garbage",
+    ]
+    for source in invalid_cases {
+        let res = try reject_duplicate_keys(source)
+        let ok = match res {
+            .Err(.InvalidJson(_)) => true
+            _ => false
+        }
+        assert ok
+    }
+}

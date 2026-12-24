@@ -1,0 +1,153 @@
+/// An in-memory file watcher for tests.
+namespace configuration.fake
+
+/// What a test inspects and triggers on the fake file watcher.
+pub service Control {
+    /// Marks the watch with descriptor `fd` as having a pending change. Ignored unless `fd` is open.
+    fn notify(fd: i32)
+    /// Marks every currently open watch as having a pending change.
+    fn trigger()
+    /// Paths currently being watched, in open order.
+    fn watched_paths() -> Vec<str>
+    /// The path watched by descriptor `fd`, or `.None` if not open.
+    fn path_of(fd: i32) -> Option<str>
+    /// How many times `renew` has been called on descriptor `fd` (0 if not open).
+    fn renewals(fd: i32) -> u64
+    /// Total number of `renew` calls across all watches, including closed ones.
+    fn total_renewals() -> u64
+    /// When `true`, `FileWatcher.open` fails with `QueueFailed`.
+    fn set_fail_open(fail_open: bool)
+}
+
+priv struct FakeWatch {
+    id: u64
+    fd: i32
+    path: str
+    dirty: bool = false
+    renewals: u64 = 0
+}
+
+priv struct State {
+    next_id: u64 = 1
+    next_fd: i32 = 100
+    fail_open: bool = false
+    total_renewals: u64 = 0
+    watches: Vec<FakeWatch> = []
+}
+
+pub layer Watcher: configuration.watcher.FileWatcher, Control {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+
+    fn open(path: str) -> configuration.watcher.Watch fails { configuration.watcher.Error } {
+        let maybe_id: Option<u64> = state.with_mutex { mut s =>
+            if s.fail_open { return .None }
+            let id = s.next_id
+            let fd = s.next_fd
+            s.next_id += 1
+            s.next_fd += 1
+            s.watches.push(FakeWatch { id, fd, path: path.clone() })
+            .Some(id)
+        }
+        let .Some(id) = maybe_id else { fail .QueueFailed }
+        configuration.watcher.new_watch(id)
+    }
+
+    fn poll_fd(w: configuration.watcher.Watch) -> i32 {
+        state.with_mutex { mut s =>
+            for item in s.watches {
+                if item.id == w.id { return item.fd }
+            }
+            -1
+        }
+    }
+
+    fn poll(w: configuration.watcher.Watch) -> bool {
+        state.with_mutex { mut s =>
+            let i: u64 = 0
+            while i < s.watches.len() {
+                if s.watches[i].id == w.id {
+                    return std.mem.replace(mut s.watches[i].dirty, false)
+                }
+                i += 1
+            }
+            false
+        }
+    }
+
+    fn renew(w: configuration.watcher.Watch) {
+        state.with_mutex { mut s =>
+            let i: u64 = 0
+            while i < s.watches.len() {
+                if s.watches[i].id == w.id {
+                    s.watches[i].dirty = false
+                    s.watches[i].renewals += 1
+                    s.total_renewals += 1
+                    return
+                }
+                i += 1
+            }
+        }
+    }
+
+    fn close(move w: configuration.watcher.Watch) {
+        let id = configuration.watcher.end_watch(move w)
+        state.with_mutex { mut s => s.watches.retain { item => item.id != id } }
+    }
+
+    fn notify(fd: i32) {
+        state.with_mutex { mut s =>
+            let i: u64 = 0
+            while i < s.watches.len() {
+                if s.watches[i].fd == fd {
+                    s.watches[i].dirty = true
+                    return
+                }
+                i += 1
+            }
+        }
+    }
+
+    fn trigger() {
+        state.with_mutex { mut s =>
+            let i: u64 = 0
+            while i < s.watches.len() {
+                s.watches[i].dirty = true
+                i += 1
+            }
+        }
+    }
+
+    fn watched_paths() -> Vec<str> {
+        state.with_mutex { mut s =>
+            let out: Vec<str> = []
+            for item in s.watches { out.push(item.path.clone()) }
+            out
+        }
+    }
+
+    fn path_of(fd: i32) -> Option<str> {
+        state.with_mutex { mut s =>
+            for item in s.watches {
+                if item.fd == fd { return .Some(item.path.clone()) }
+            }
+            .None
+        }
+    }
+
+    fn renewals(fd: i32) -> u64 {
+        state.with_mutex { mut s =>
+            for item in s.watches {
+                if item.fd == fd { return item.renewals }
+            }
+            0
+        }
+    }
+
+    fn total_renewals() -> u64 {
+        state.with_mutex { mut s => s.total_renewals }
+    }
+
+    fn set_fail_open(fail_open: bool) {
+        state.with_mutex { mut s => s.fail_open = fail_open }
+    }
+}

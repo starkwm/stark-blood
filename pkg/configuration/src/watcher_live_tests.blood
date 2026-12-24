@@ -1,0 +1,216 @@
+/// Live kqueue file watcher tests against real temporary directories.
+namespace configuration.watcher
+
+priv fn write_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw: [u8] = text
+    std.sys.Fs.write_all(fd, raw)?
+}
+
+test "live watcher observes modification, atomic replacement, deletion, and recreation" {
+    provide { std.sys.Host, configuration.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stark-cfg-")?
+        defer dir.close_quiet()
+        let path = dir.join("config.json")?
+        write_in_place(path, "initial")?
+
+        let w = FileWatcher.open(path)?
+        defer FileWatcher.close(move w)
+        let kq = FileWatcher.poll_fd(w)
+        assert kq >= 0
+        assert !FileWatcher.poll(w)
+
+        // Direct in-place modification.
+        write_in_place(path, "updated-in-place")?
+        assert FileWatcher.poll(w)
+        assert !FileWatcher.poll(w)
+
+        // Atomic write-rename replacement twice in a row.
+        for content in ["atomic-one", "atomic-two"] {
+            let tmp = dir.join("config.json.tmp")?
+            write_in_place(tmp, content)?
+            std.sys.Fs.rename(tmp, path)?
+            assert FileWatcher.poll(w)
+            FileWatcher.renew(w)
+            assert FileWatcher.poll_fd(w) == kq
+            assert !FileWatcher.poll(w)
+        }
+
+        // Deletion.
+        std.sys.Fs.remove(path)?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Recreation.
+        write_in_place(path, "recreated")?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Subsequent in-place write on the recreated file still fires.
+        write_in_place(path, "after-recreate")?
+        assert FileWatcher.poll(w)
+    }
+}
+
+test "live watcher observes initial file creation under missing parent directories" {
+    provide { std.sys.Host, configuration.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stark-cfg-missing-")?
+        defer dir.close_quiet()
+        let parent = dir.join("one/two")?
+        let path = std.path.join(parent, "config.json")
+
+        let w = FileWatcher.open(path)?
+        defer FileWatcher.close(move w)
+        assert !FileWatcher.poll(w)
+
+        // Creating the missing intermediate directories notifies the closest existing ancestor.
+        std.sys.Fs.make_dir_all(parent)?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Creating the configuration file inside the new directory fires.
+        write_str(path, "{\"ok\": true}")?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Editing the newly created file fires directly.
+        write_in_place(path, "{\"ok\": false}")?
+        assert FileWatcher.poll(w)
+    }
+}
+
+test "live watcher observes symlink target edits and symlink retargeting" {
+    provide { std.sys.Host, configuration.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stark-cfg-sym-")?
+        defer dir.close_quiet()
+        let v1_dir = dir.join("v1")?
+        let v2_dir = dir.join("v2")?
+        let links_dir = dir.join("links")?
+        std.sys.Fs.make_dir_all(v1_dir)?
+        std.sys.Fs.make_dir_all(v2_dir)?
+        std.sys.Fs.make_dir_all(links_dir)?
+
+        let target1 = std.path.join(v1_dir, "config.json")
+        let target2 = std.path.join(v2_dir, "config.json")
+        let link = std.path.join(links_dir, "config.json")
+        write_in_place(target1, "v1")?
+        write_in_place(target2, "v2")?
+        std.sys.Fs.symlink(target1, link)?
+
+        let w = FileWatcher.open(link)?
+        defer FileWatcher.close(move w)
+        assert !FileWatcher.poll(w)
+
+        // Editing the symlink target fires.
+        write_in_place(target1, "v1-edited")?
+        assert FileWatcher.poll(w)
+        assert !FileWatcher.poll(w)
+
+        // Atomically retargeting the symlink to target2 fires via the symlink's parent directory.
+        let staging = std.path.join(links_dir, "config.json.next")
+        std.sys.Fs.symlink(target2, staging)?
+        std.sys.Fs.rename(staging, link)?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Edits to the old target no longer fire after renew.
+        write_in_place(target1, "v1-ignored")?
+        assert !FileWatcher.poll(w)
+
+        // Edits to the new target fire.
+        write_in_place(target2, "v2-edited")?
+        assert FileWatcher.poll(w)
+    }
+}
+
+test "live watcher observes directory entries and regular files inside a watched directory" {
+    provide { std.sys.Host, configuration.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stark-cfg-dir-")?
+        defer dir.close_quiet()
+        let conf_dir = dir.join("conf.d")?
+        std.sys.Fs.make_dir_all(conf_dir)?
+        let first = std.path.join(conf_dir, "01.jsonc")
+        write_in_place(first, "{}")?
+
+        let w = FileWatcher.open(conf_dir)?
+        defer FileWatcher.close(move w)
+        assert !FileWatcher.poll(w)
+
+        // Editing an existing regular file in the watched directory fires.
+        write_in_place(first, "{\"a\": 1}")?
+        assert FileWatcher.poll(w)
+        assert !FileWatcher.poll(w)
+
+        // Creating a second file in the watched directory fires.
+        let second = std.path.join(conf_dir, "02.jsonc")
+        write_in_place(second, "{\"b\": 2}")?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Editing the newly added file after renew fires.
+        write_in_place(second, "{\"b\": 3}")?
+        assert FileWatcher.poll(w)
+    }
+}
+
+test "live watcher follows relative symlink hops and dangling targets" {
+    provide { std.sys.Host, configuration.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stark-cfg-chain-")?
+        defer dir.close_quiet()
+        let a_dir = dir.join("a")?
+        let b_dir = dir.join("b")?
+        let c_dir = dir.join("c")?
+        let d_dir = dir.join("d")?
+        std.sys.Fs.make_dir_all(a_dir)?
+        std.sys.Fs.make_dir_all(b_dir)?
+        std.sys.Fs.make_dir_all(d_dir)?
+
+        let link = std.path.join(a_dir, "config.json")
+        let mid = std.path.join(b_dir, "mid.json")
+        let target_c = std.path.join(c_dir, "real.json")
+        let target_d = std.path.join(d_dir, "alt.json")
+        write_in_place(target_d, "alt")?
+
+        // a/config.json -> ../b/mid.json -> ../c/real.json (c/ does not exist yet).
+        std.sys.Fs.symlink("../b/mid.json", link)?
+        std.sys.Fs.symlink("../c/real.json", mid)?
+
+        let w = FileWatcher.open(link)?
+        defer FileWatcher.close(move w)
+        assert !FileWatcher.poll(w)
+
+        // Creating the missing target directory and file notifies via ancestor watching.
+        std.sys.Fs.make_dir_all(c_dir)?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        write_in_place(target_c, "real")?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Retargeting the intermediate symlink hop notifies via b/'s watch.
+        let mid_next = std.path.join(b_dir, "mid.json.next")
+        std.sys.Fs.symlink("../d/alt.json", mid_next)?
+        std.sys.Fs.rename(mid_next, mid)?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        assert !FileWatcher.poll(w)
+
+        // Now edits to d/alt.json fire.
+        write_in_place(target_d, "alt-updated")?
+        assert FileWatcher.poll(w)
+    }
+}

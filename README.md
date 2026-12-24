@@ -18,16 +18,25 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 | Package | Contents |
 | --- | --- |
 | [`macos`](docs/index.md) | Global hotkeys, key names, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
+| [`configuration`](docs/configuration.md) | Byte-offset-preserving JSONC normalization and `kqueue` file watching, with a fake watcher for tests |
 
 ## Installation
 
-Add the package, allowing its C calls and the four callbacks macOS makes:
+Add `macos`, allowing its C calls and the four callbacks macOS makes:
 
 ```sh
 blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.3.0 \
   --allow-ffi --allow-callback stark_macos_app_changed \
   --allow-callback stark_macos_layout_changed \
   --allow-callback stark_macos_ready --allow-callback stark_macos_tap
+blood pkg lock
+```
+
+Add `configuration`, allowing filesystem inspection and its POSIX `kqueue` calls (no callbacks or Apple frameworks):
+
+```sh
+blood pkg add github:starkwm/stark-blood --name=configuration --path=pkg/configuration \
+  --caps=Fs --allow-ffi
 blood pkg lock
 ```
 
@@ -91,6 +100,7 @@ Browse the [documentation index](docs/index.md):
 - [Key names](docs/keyboard.md): naming keys and following the keyboard layout.
 - [Applications](docs/apps.md): running applications and their changes.
 - [Testing](docs/testing.md): the fake Mac.
+- [Configuration](docs/configuration.md): JSONC normalization, file watching, and the fake watcher.
 
 ## Development
 

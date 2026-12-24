@@ -1,0 +1,14 @@
+/// JSONC normalization and kqueue-based file watching, with a test layer.
+Package {
+    name: "configuration"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "kqueue",
+            "kevent",
+            "open",
+            "close",
+        ]
+    }
+}

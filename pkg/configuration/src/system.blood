@@ -1,0 +1,27 @@
+/// The POSIX kqueue and file descriptor calls behind the live file watcher.
+namespace configuration.system
+
+/// Darwin `struct kevent` (32 bytes).
+@repr(C) @derive(Copy)
+pub struct Kevent {
+    ident: u64 = 0
+    filter: i16 = 0
+    flags: u16 = 0
+    fflags: u32 = 0
+    data: i64 = 0
+    udata: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Timespec {
+    seconds: i64 = 0
+    nanoseconds: i64 = 0
+}
+
+pub shareable extern service Posix {
+    fn kqueue() -> i32 = "kqueue"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn kevent_register(kq: i32, change: Kevent, nchanges: i32, events: u64, nevents: i32, timeout: u64) -> i32 = "kevent"
+    fn kevent_poll(kq: i32, changes: u64, nchanges: i32, mut event: Kevent, nevents: i32, timeout: Timespec) -> i32 = "kevent"
+}

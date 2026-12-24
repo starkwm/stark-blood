@@ -1,0 +1,86 @@
+/// Hermetic tests for the fake file watcher.
+namespace configuration.fake
+
+test "fake watcher tracks open paths and notifies individual or all watches" {
+    provide { Watcher } {
+        let w1 = configuration.watcher.FileWatcher.open("/etc/app/a.jsonc")?
+        defer configuration.watcher.FileWatcher.close(move w1)
+        let w2 = configuration.watcher.FileWatcher.open("/etc/app/b.jsonc")?
+        defer configuration.watcher.FileWatcher.close(move w2)
+
+        let fd1 = configuration.watcher.FileWatcher.poll_fd(w1)
+        let fd2 = configuration.watcher.FileWatcher.poll_fd(w2)
+        assert fd1 != fd2
+        assert Control.watched_paths() == ["/etc/app/a.jsonc", "/etc/app/b.jsonc"]
+        assert Control.path_of(fd1) == .Some("/etc/app/a.jsonc")
+        assert Control.path_of(fd2) == .Some("/etc/app/b.jsonc")
+        assert Control.path_of(9999) is .None
+
+        assert !configuration.watcher.FileWatcher.poll(w1)
+        assert !configuration.watcher.FileWatcher.poll(w2)
+
+        // Notifying an unknown descriptor is a no-op.
+        Control.notify(9999)
+        assert !configuration.watcher.FileWatcher.poll(w1)
+        assert !configuration.watcher.FileWatcher.poll(w2)
+
+        // Notifying one descriptor only marks that watch.
+        Control.notify(fd1)
+        assert configuration.watcher.FileWatcher.poll(w1)
+        assert !configuration.watcher.FileWatcher.poll(w1)
+        assert !configuration.watcher.FileWatcher.poll(w2)
+
+        // Trigger marks every open watch once.
+        Control.trigger()
+        assert configuration.watcher.FileWatcher.poll(w1)
+        assert configuration.watcher.FileWatcher.poll(w2)
+        assert !configuration.watcher.FileWatcher.poll(w1)
+        assert !configuration.watcher.FileWatcher.poll(w2)
+    }
+}
+
+test "fake watcher counts renewals, preserves poll_fd, and cleans up on close" {
+    provide { Watcher } {
+        let w = configuration.watcher.FileWatcher.open("/tmp/config.jsonc")?
+        let fd = configuration.watcher.FileWatcher.poll_fd(w)
+
+        assert Control.renewals(fd) == 0
+        assert Control.total_renewals() == 0
+
+        Control.notify(fd)
+        configuration.watcher.FileWatcher.renew(w)
+        assert configuration.watcher.FileWatcher.poll_fd(w) == fd
+        assert !configuration.watcher.FileWatcher.poll(w)
+        assert Control.renewals(fd) == 1
+        assert Control.total_renewals() == 1
+
+        configuration.watcher.FileWatcher.renew(w)
+        assert Control.renewals(fd) == 2
+        assert Control.total_renewals() == 2
+
+        configuration.watcher.FileWatcher.close(move w)
+        assert Control.watched_paths().is_empty()
+        assert Control.path_of(fd) is .None
+        assert Control.renewals(fd) == 0
+        assert Control.total_renewals() == 2
+    }
+}
+
+test "fake watcher can simulate open failures" {
+    provide { Watcher } {
+        Control.set_fail_open(true)
+        let refused = try {
+            let w = configuration.watcher.FileWatcher.open("/tmp/config.jsonc")?
+            configuration.watcher.FileWatcher.close(move w)
+            false
+        } catch {
+            configuration.watcher.Error.QueueFailed => true
+        }
+        assert refused
+        assert Control.watched_paths().is_empty()
+
+        Control.set_fail_open(false)
+        let w = configuration.watcher.FileWatcher.open("/tmp/config.jsonc")?
+        configuration.watcher.FileWatcher.close(move w)
+    }
+}
