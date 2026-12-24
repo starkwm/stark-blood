@@ -1,0 +1,15 @@
+/// CoreGraphics window-list queries, needing neither Accessibility nor Screen Recording permission.
+namespace macos.windows
+
+/// Metadata for one window from `CGWindowListCopyWindowInfo`.
+@derive(Copy, Eq, Show)
+pub struct WindowInfo {
+    pub id: u32
+    pub pid: i32
+    pub layer: i32
+}
+
+pub service Windows {
+    /// Lists windows in front-to-back z-order. Returns `.None` if CoreGraphics returns null.
+    fn window_list(on_screen_only: bool, exclude_desktop: bool) -> Option<Vec<WindowInfo>>
+}

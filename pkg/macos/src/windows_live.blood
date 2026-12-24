@@ -1,0 +1,61 @@
+/// The live CoreGraphics window-list layer.
+namespace macos.windows
+
+priv const ON_SCREEN_ONLY: u32 = 1
+priv const EXCLUDE_DESKTOP: u32 = 16
+priv const NUMBER_SINT32: i64 = 3
+priv const NUMBER_SINT64: i64 = 4
+
+priv fn dict_u32(dict: u64, key: u64, number_type: u64) -> Option<u32> needs { macos.system.Mac } {
+    if key == 0 { return .None }
+    let value = macos.system.Mac.dict_value(dict, key)
+    if value == 0 || macos.system.Mac.type_id(value) != number_type { return .None }
+    let raw: i64 = 0
+    if macos.system.Mac.number_get_i64(value, NUMBER_SINT64, mut raw) == 0 { return .None }
+    if raw <= 0 || raw > 0xFFFF_FFFF { return .None }
+    .Some(raw.to_u32())
+}
+
+priv fn dict_i32(dict: u64, key: u64, number_type: u64) -> Option<i32> needs { macos.system.Mac } {
+    if key == 0 { return .None }
+    let value = macos.system.Mac.dict_value(dict, key)
+    if value == 0 || macos.system.Mac.type_id(value) != number_type { return .None }
+    let raw: i32 = 0
+    if macos.system.Mac.number_get_i32(value, NUMBER_SINT32, mut raw) == 0 { return .None }
+    .Some(raw)
+}
+
+priv fn read_window_list(on_screen_only: bool, exclude_desktop: bool) -> Option<Vec<WindowInfo>> needs { macos.system.Mac } {
+    let options: u32 = (if on_screen_only { ON_SCREEN_ONLY } else { 0 })
+        | (if exclude_desktop { EXCLUDE_DESKTOP } else { 0 })
+    let list = macos.system.Mac.window_list_copy(options, 0)
+    if list == 0 { return .None }
+    defer macos.system.Mac.release(list)
+    if macos.system.Mac.type_id(list) != macos.system.Mac.array_type_id() { return .None }
+
+    let count = macos.system.Mac.array_count(list)
+    if count <= 0 { return .Some([]) }
+
+    let k_number = macos.system.symbol_value(macos.system.Mac.window_number_symbol())
+    let k_pid = macos.system.symbol_value(macos.system.Mac.window_owner_pid_symbol())
+    let k_layer = macos.system.symbol_value(macos.system.Mac.window_layer_symbol())
+    let dict_type = macos.system.Mac.dict_type_id()
+    let number_type = macos.system.Mac.number_type_id()
+
+    let result: Vec<WindowInfo> = []
+    for i in 0..count {
+        let entry = macos.system.Mac.array_value(list, i)
+        if entry == 0 || macos.system.Mac.type_id(entry) != dict_type { continue }
+        let .Some(id) = dict_u32(entry, k_number, number_type) else { continue }
+        let pid = dict_i32(entry, k_pid, number_type) ?? 0
+        let layer = dict_i32(entry, k_layer, number_type) ?? 0
+        result.push(WindowInfo { id, pid, layer })
+    }
+    .Some(result)
+}
+
+pub layer Windows.Live: Windows needs { macos.system.Mac } {
+    fn window_list(on_screen_only: bool, exclude_desktop: bool) -> Option<Vec<WindowInfo>> {
+        read_window_list(on_screen_only, exclude_desktop)
+    }
+}

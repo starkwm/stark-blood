@@ -27,6 +27,10 @@ pub enum Change { Launched(App), Activated(App), Quit(App) }
 pub service Apps {
     fn running() -> Vec<App>
     fn frontmost() -> Option<App>
+    /// Whether an application with `pid` is currently running.
+    fn is_running(pid: i32) -> bool
+    /// Requests that macOS bring the application with `pid` to the front.
+    fn activate(pid: i32) -> bool
     /// Sends changes to the loop. macOS does not report background processes.
     fn observe(l: macos.loop.Loop) fails { Error }
     /// Stops sending changes. Those that are already waiting still arrive.

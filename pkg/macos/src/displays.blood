@@ -1,0 +1,12 @@
+/// Active display geometry and backing scale factors in macOS top-left main-display coordinates.
+namespace macos.displays
+
+pub service Displays {
+    /// Bounds of every active display in global top-left main-display coordinates, matching
+    /// Accessibility window coordinates. The main display is first.
+    fn screen_frames() -> Vec<macos.Rect>
+    /// The first active display intersecting `rect`, if any.
+    fn display_for_rect(rect: macos.Rect) -> Option<u32>
+    /// Backing scale factor (`pixel width / point width`) for `display_id`, defaulting to `1.0`.
+    fn backing_scale(display_id: u32) -> f64
+}

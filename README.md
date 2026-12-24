@@ -17,7 +17,7 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 
 | Package | Contents |
 | --- | --- |
-| [`macos`](docs/index.md) | Global hotkeys, key names, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
+| [`macos`](docs/index.md) | Global hotkeys, key names, application changes, display geometry, CoreGraphics window lists, Accessibility window control, and timers/descriptors on one loop, with a fake Mac for tests |
 | [`configuration`](docs/configuration.md) | Byte-offset-preserving JSONC normalization and `kqueue` file watching, with a fake watcher for tests |
 | [`ipc`](docs/ipc.md) | Unix-domain control socket client, poll-driven server, Swift `StarkIPC`-compatible JSON messages, and an in-memory fake bus |
 | [`skylight`](docs/skylight.md) | Read-only macOS WindowServer Space queries via runtime-loaded `SkyLight.framework`, with a fake layer for tests |
@@ -116,7 +116,10 @@ Browse the [documentation index](docs/index.md):
 - [Main loop](docs/loop.md): events, timers, watching descriptors, and errors.
 - [Hotkeys](docs/hotkeys.md): bindings, permission, and limits.
 - [Key names](docs/keyboard.md): naming keys and following the keyboard layout.
-- [Applications](docs/apps.md): running applications and their changes.
+- [Applications](docs/apps.md): running applications, activation, and changes.
+- [Displays](docs/displays.md): active screen geometry and backing scale factors.
+- [Windows](docs/windows.md): CoreGraphics window-list queries in z-order.
+- [Accessibility](docs/accessibility.md): inspecting, moving, and raising application windows.
 - [Testing](docs/testing.md): the fake Mac.
 - [Configuration](docs/configuration.md): JSONC normalization, file watching, and the fake watcher.
 - [Control IPC](docs/ipc.md): Unix-domain client, poll-driven server, wire messages, and fake bus.

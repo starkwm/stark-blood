@@ -1,0 +1,15 @@
+/// Tests the live CoreGraphics window-list layer without requiring Accessibility or Screen Recording.
+namespace macos.windows
+
+test "window_list returns well-formed window entries" {
+    provide { macos.system.Mac, Windows.Live } {
+        let .Some(all) = Windows.window_list(false, false) else { assert false; return }
+        for info in all {
+            assert info.id != 0
+        }
+        let .Some(on_screen) = Windows.window_list(true, true) else { assert false; return }
+        for info in on_screen {
+            assert info.id != 0
+        }
+    }
+}
