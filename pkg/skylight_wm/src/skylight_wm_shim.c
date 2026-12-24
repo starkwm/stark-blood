@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -36,6 +37,8 @@ typedef void (*ConnectionNotify)(ID, const void *, intptr_t, void *, CID);
     X(int, SLSRemoveNotifyProc, (Notify, ID, void *)) \
     X(int, SLSRegisterConnectionNotifyProc, (CID, ConnectionNotify, ID, void *)) \
     X(int, SLSRemoveConnectionNotifyProc, (CID, ConnectionNotify, ID, void *)) \
+    X(int, SLSGetEventPort, (CID, mach_port_t *)) \
+    X(CFTypeRef, SLEventCreateNextEvent, (CID)) \
     X(int, SLSRequestNotificationsForWindows, (CID, const ID *, int)) \
     X(int, CGSNewRegionWithRect, (const CGRect *, CFTypeRef *)) \
     X(int, SLSNewWindow, (CID, int, float, float, CFTypeRef, ID *)) \
@@ -178,6 +181,8 @@ static bool overflow;
 static const ID codes[] = {723,804,806,807,808,811,815,816,1322,1325,1326,1401,1508};
 static size_t registered;
 static bool connected;
+static CFMachPortRef event_port;
+static CFRunLoopSourceRef event_source;
 typedef struct { ID code, window; } Packet;
 
 static void notify(ID code, const void *bytes, intptr_t count, void *token) {
@@ -202,8 +207,40 @@ static void connection_notify(ID code, const void *bytes, intptr_t count, void *
     notify(code, bytes, count, token);
 }
 
+// SkyLight only calls notify procs while its connection's event queue is drained. AppKit's event loop
+// does that; a plain CFRunLoop does not, so drain the queue whenever its port has a message.
+static void drain(CFMachPortRef port, void *message, CFIndex size, void *info) {
+    (void)port; (void)message; (void)size; (void)info;
+    CFTypeRef event;
+    while ((event = SLEventCreateNextEvent(cid))) CFRelease(event);
+}
+
+static bool watch_events(void) {
+    mach_port_t port = MACH_PORT_NULL;
+    if (SLSGetEventPort(cid, &port) || port == MACH_PORT_NULL) return false;
+    event_port = CFMachPortCreateWithPort(NULL, port, drain, NULL, NULL);
+    if (!event_port) return false;
+    event_source = CFMachPortCreateRunLoopSource(NULL, event_port, 0);
+    if (!event_source) return false;
+    CFRunLoopAddSource(CFRunLoopGetMain(), event_source, kCFRunLoopDefaultMode);
+    return true;
+}
+
+static void unwatch_events(void) {
+    if (event_source) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), event_source, kCFRunLoopDefaultMode);
+        CFRelease(event_source);
+        event_source = NULL;
+    }
+    if (event_port) {
+        CFRelease(event_port);
+        event_port = NULL;
+    }
+}
+
 void stark_wm_stop(void) {
     if (reader < 0) return;
+    unwatch_events();
     pthread_mutex_lock(&lock);
     close(writer);
     close(reader);
@@ -235,6 +272,7 @@ int stark_wm_start(void) {
     }
     if (SLSRegisterConnectionNotifyProc(cid, connection_notify, 1204, (void *)epoch)) goto fail;
     connected = true;
+    if (!watch_events()) goto fail;
     return 1;
 fail:
     stark_wm_stop();
