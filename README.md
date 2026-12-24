@@ -19,6 +19,7 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 | --- | --- |
 | [`macos`](docs/index.md) | Global hotkeys, key names, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
 | [`configuration`](docs/configuration.md) | Byte-offset-preserving JSONC normalization and `kqueue` file watching, with a fake watcher for tests |
+| [`ipc`](docs/ipc.md) | Unix-domain control socket client, poll-driven server, Swift `StarkIPC`-compatible JSON messages, and an in-memory fake bus |
 
 ## Installation
 
@@ -37,6 +38,14 @@ Add `configuration`, allowing filesystem inspection and its POSIX `kqueue` calls
 ```sh
 blood pkg add github:starkwm/stark-blood --name=configuration --path=pkg/configuration \
   --caps=Fs --allow-ffi
+blood pkg lock
+```
+
+Add `ipc` (no callbacks or Apple frameworks required):
+
+```sh
+blood pkg add github:starkwm/stark-blood --name=ipc --path=pkg/ipc \
+  --caps=Clock,Fs,Net --allow-ffi
 blood pkg lock
 ```
 
@@ -101,6 +110,7 @@ Browse the [documentation index](docs/index.md):
 - [Applications](docs/apps.md): running applications and their changes.
 - [Testing](docs/testing.md): the fake Mac.
 - [Configuration](docs/configuration.md): JSONC normalization, file watching, and the fake watcher.
+- [Control IPC](docs/ipc.md): Unix-domain client, poll-driven server, wire messages, and fake bus.
 
 ## Development
 

@@ -1,0 +1,166 @@
+/// Hermetic tests for `ipc.service.ControlSocket` and `ipc.fake.Bus`.
+namespace ipc.fake
+
+test "fake bus handles request roundtrip and invalid JSON errors" {
+    provide { Bus } {
+        let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/test.sock" })?
+        defer ipc.service.ControlSocket.close(move sock)
+
+        assert ipc.service.ControlSocket.is_running(sock)
+        assert Control.server_running()
+        assert Control.open_path() == .Some("/tmp/test.sock")
+        assert ipc.service.ControlSocket.listener_fd(sock) is .None
+        assert ipc.service.ControlSocket.next_deadline_ns(sock) is .None
+
+        let c1 = Control.send(ipc.message.ControlRequest { command: "status", arguments: ["brief"] })
+        let c2 = Control.send_invalid("unexpected token")
+        assert Control.is_connected(c1)
+        assert Control.is_connected(c2)
+
+        let events = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert events.len() == 2
+        for ev in events {
+            match ev {
+                .Request { id, request } => {
+                    assert request.command == "status"
+                    assert request.arguments == ["brief"]
+                    ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                        response: ipc.message.ControlResponse.with_value(.Str { value: "running" })
+                    })
+                }
+                .InvalidRequest { id, error } => {
+                    ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                        response: ipc.message.ControlResponse.failure(error)
+                    })
+                }
+                _ => { assert false }
+            }
+        }
+
+        assert Control.receive(c1) == .Some(ipc.message.ControlResponse.with_value(.Str { value: "running" }))
+        assert Control.receive(c1) is .None
+        assert !Control.is_connected(c1)
+        assert Control.receive(c2) == .Some(ipc.message.ControlResponse.failure("unexpected token"))
+        assert !Control.is_connected(c2)
+    }
+}
+
+test "fake bus fans out published events and cleans up disconnected subscribers" {
+    provide { Bus } {
+        let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/sub.sock" })?
+        defer ipc.service.ControlSocket.close(move sock)
+
+        let sub1 = Control.send(ipc.message.ControlRequest { command: "subscribe" })
+        let sub2 = Control.send(ipc.message.ControlRequest { command: "subscribe" })
+        let one_shot = Control.send(ipc.message.ControlRequest { command: "ping" })
+
+        for ev in ipc.service.ControlSocket.poll(sock, .Some(0))? {
+            match ev {
+                .Request { id, request } => {
+                    if request.command == "subscribe" {
+                        ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                            response: ipc.message.ControlResponse.with_value(.Str { value: "ready" })
+                            keep_open: true
+                        })
+                    } else {
+                        ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                            response: ipc.message.ControlResponse.success()
+                        })
+                    }
+                }
+                _ => { assert false }
+            }
+        }
+
+        assert ipc.service.ControlSocket.subscriber_count(sock) == 2
+        assert Control.is_subscribed(sub1)
+        assert Control.is_subscribed(sub2)
+        assert !Control.is_subscribed(one_shot)
+
+        let update1 = ipc.message.ControlResponse.with_value(std.json.Value.from_u64(1))
+        let update2 = ipc.message.ControlResponse.with_value(std.json.Value.from_u64(2))
+        ipc.service.ControlSocket.publish(sock, update1)
+        ipc.service.ControlSocket.publish(sock, update2)
+
+        let ready = ipc.message.ControlResponse.with_value(.Str { value: "ready" })
+        assert Control.receive_all(sub1) == [ready.clone(), update1.clone(), update2.clone()]
+        assert Control.receive_all(sub2) == [ready, update1, update2]
+        assert Control.receive_all(one_shot) == [ipc.message.ControlResponse.success()]
+
+        Control.disconnect(sub1)
+        assert !Control.is_subscribed(sub1)
+        assert ipc.service.ControlSocket.subscriber_count(sock) == 1
+
+        let closed_events = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert closed_events == [.SubscriberClosed { id: ipc.server.RequestId { raw: sub1.raw } }]
+
+        let update3 = ipc.message.ControlResponse.with_value(std.json.Value.from_u64(3))
+        ipc.service.ControlSocket.publish(sock, update3)
+        assert Control.receive(sub1) is .None
+        assert Control.receive(sub2) == .Some(update3)
+    }
+}
+
+test "fake bus delivers stop reply, fires flush notifications, and stops the server" {
+    provide { Bus } {
+        let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/stop.sock" })?
+        defer ipc.service.ControlSocket.close(move sock)
+
+        let notify_client = Control.send(ipc.message.ControlRequest { command: "ping" })
+        Control.disconnect(notify_client)
+        let stop_client = Control.send(ipc.message.ControlRequest { command: "stop" })
+
+        for ev in ipc.service.ControlSocket.poll(sock, .Some(0))? {
+            match ev {
+                .Request { id, request } => {
+                    if request.command == "ping" {
+                        ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                            response: ipc.message.ControlResponse.success()
+                            after_flush: .Notify(42)
+                        })
+                    } else {
+                        ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                            response: ipc.message.ControlResponse.with_value(.Str { value: "bye" })
+                            after_flush: .Stop
+                        })
+                    }
+                }
+                _ => { assert false }
+            }
+        }
+
+        // Disconnected client gets no response, but its AfterFlush.Notify still fires.
+        assert Control.receive(notify_client) is .None
+        // Stop client receives its reply before the server stops.
+        assert Control.receive(stop_client) == .Some(ipc.message.ControlResponse.with_value(.Str { value: "bye" }))
+        assert !ipc.service.ControlSocket.is_running(sock)
+        assert !Control.server_running()
+
+        let tail = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert tail == [.Flushed(42), .Stopped]
+    }
+}
+
+priv fn unwrap_open_err(move res: Result<ipc.service.Socket, ipc.Error>) -> Option<ipc.Error> needs { ipc.service.ControlSocket } {
+    match move res {
+        .Ok(s) => {
+            ipc.service.ControlSocket.close(move s)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "fake bus validates config and supports injected open errors" {
+    provide { Bus } {
+        assert unwrap_open_err(try ipc.service.ControlSocket.open(ipc.server.Config { path: "" })) is .Some(ipc.Error.InvalidPath { .. })
+        assert unwrap_open_err(try ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/a.sock", connection_timeout_ns: 0 })) is .Some(ipc.Error.InvalidConfig { .. })
+
+        Control.fail_open(.Some(ipc.Error.AlreadyRunning { service_name: "stags" }))
+        assert unwrap_open_err(try ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/a.sock" })) == .Some(ipc.Error.AlreadyRunning { service_name: "stags" })
+
+        let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/a.sock", service_name: "stags" })?
+        defer ipc.service.ControlSocket.close(move sock)
+        assert unwrap_open_err(try ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/a.sock", service_name: "stags" })) == .Some(ipc.Error.AlreadyRunning { service_name: "stags" })
+    }
+}

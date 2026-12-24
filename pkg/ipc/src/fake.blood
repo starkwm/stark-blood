@@ -1,0 +1,239 @@
+/// An in-memory control bus for testing daemons without filesystem sockets.
+namespace ipc.fake
+
+/// Identifies a simulated client connection injected via `ipc.fake.Control`.
+@derive(Copy, Eq, Show)
+pub struct ClientId {
+    pub raw: u64
+}
+
+/// What a test does to the fake control bus.
+pub service Control {
+    /// Injects a decoded `ControlRequest` as a new client, returning its `ClientId`.
+    fn send(request: ipc.message.ControlRequest) -> ClientId
+    /// Injects an invalid JSON error as a new client, returning its `ClientId`.
+    fn send_invalid(error: str) -> ClientId
+    /// Pops the oldest response delivered to `client` (direct reply or published broadcast).
+    fn receive(client: ClientId) -> Option<ipc.message.ControlResponse>
+    /// Drains all responses currently queued for `client`.
+    fn receive_all(client: ClientId) -> Vec<ipc.message.ControlResponse>
+    /// Simulates `client` disconnecting. Emits `SubscriberClosed` on the next `poll` if subscribed.
+    fn disconnect(client: ClientId)
+    /// Whether `client` is still connected (awaiting reply or subscribed).
+    fn is_connected(client: ClientId) -> bool
+    /// Whether `client` is currently subscribed (`keep_open: true`).
+    fn is_subscribed(client: ClientId) -> bool
+    /// Whether the fake control socket is currently running.
+    fn server_running() -> bool
+    /// Configures the next `ControlSocket.open` call to fail with `err`.
+    fn fail_open(err: Option<ipc.Error>)
+    /// Returns the socket path passed to `ControlSocket.open` while open.
+    fn open_path() -> Option<str>
+}
+
+priv struct FakeClient {
+    id: u64
+    connected: bool
+    subscribed: bool
+    inbox: Vec<ipc.message.ControlResponse> = []
+}
+
+priv struct State {
+    is_open: bool = false
+    running: bool = false
+    path: Option<str> = .None
+    service_name: str = "server"
+    next_id: u64 = 1
+    clients: Vec<FakeClient> = []
+    events: Vec<ipc.server.Event> = []
+    open_error: Option<ipc.Error> = .None
+}
+
+priv fn find_client(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn open_in(mut s: State, config: ipc.server.Config) fails { ipc.Error } {
+    if s.open_error is .Some(_) {
+        let err = std.mem.replace(mut s.open_error, .None)
+        if err is .Some(e) { fail e }
+    }
+    ipc.validate_path(config.path)?
+    if config.connection_timeout_ns == 0 {
+        fail ipc.Error.InvalidConfig { message: "connection_timeout_ns must be positive." }
+    }
+    if config.write_timeout_ns == 0 {
+        fail ipc.Error.InvalidConfig { message: "write_timeout_ns must be positive." }
+    }
+    if s.is_open {
+        fail ipc.Error.AlreadyRunning { service_name: config.service_name.clone() }
+    }
+    s.is_open = true
+    s.running = true
+    s.path = .Some(config.path.clone())
+    s.service_name = config.service_name.clone()
+}
+
+priv fn stop_in(mut s: State, emit_event: bool) {
+    if !s.running { return }
+    s.running = false
+    for c in mut s.clients {
+        c.connected = false
+        c.subscribed = false
+    }
+    if emit_event {
+        s.events.push(.Stopped)
+    }
+}
+
+priv fn close_in(mut s: State) {
+    stop_in(mut s, false)
+    s.is_open = false
+    s.path = .None
+    s.events.clear()
+}
+
+priv fn send_in(mut s: State, request: ipc.message.ControlRequest) -> ClientId {
+    let id = s.next_id
+    s.next_id += 1
+    let connected = s.running
+    s.clients.push(FakeClient { id, connected, subscribed: false })
+    if s.running {
+        s.events.push(.Request { id: ipc.server.RequestId { raw: id }, request: request.clone() })
+    }
+    ClientId { raw: id }
+}
+
+priv fn send_invalid_in(mut s: State, error: str) -> ClientId {
+    let id = s.next_id
+    s.next_id += 1
+    let connected = s.running
+    s.clients.push(FakeClient { id, connected, subscribed: false })
+    if s.running {
+        s.events.push(.InvalidRequest { id: ipc.server.RequestId { raw: id }, error: error.clone() })
+    }
+    ClientId { raw: id }
+}
+
+priv fn reply_in(mut s: State, id: ipc.server.RequestId, reply: ipc.server.Reply<ipc.message.ControlResponse>) {
+    if find_client(s, id.raw) is .Some(idx) {
+        if s.running && s.clients[idx].connected {
+            s.clients[idx].inbox.push(reply.response.clone())
+            if reply.keep_open {
+                s.clients[idx].subscribed = true
+            } else {
+                s.clients[idx].connected = false
+            }
+        }
+    }
+    match reply.after_flush {
+        .None => {}
+        .Notify(tag) => s.events.push(.Flushed(tag))
+        .Stop => stop_in(mut s, true)
+    }
+}
+
+priv fn publish_in(mut s: State, response: ipc.message.ControlResponse) {
+    if !s.running { return }
+    for i in 0..s.clients.len() {
+        if s.clients[i].connected && s.clients[i].subscribed {
+            s.clients[i].inbox.push(response.clone())
+        }
+    }
+}
+
+priv fn disconnect_in(mut s: State, client: ClientId) {
+    let .Some(idx) = find_client(s, client.raw) else { return }
+    let was_subscribed = s.clients[idx].subscribed
+    s.clients[idx].connected = false
+    s.clients[idx].subscribed = false
+    if was_subscribed && s.running {
+        s.events.push(.SubscriberClosed { id: ipc.server.RequestId { raw: client.raw } })
+    }
+}
+
+/// Provides both `ipc.service.ControlSocket` and `ipc.fake.Control` in memory.
+pub layer Bus: ipc.service.ControlSocket, Control {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+
+    fn open(config: ipc.server.Config) -> ipc.service.Socket fails { ipc.Error } {
+        state.with_mutex { mut s => open_in(mut s, config)? }
+        ipc.service.new_socket(1)
+    }
+    fn poll_fd(_s: ipc.service.Socket) -> Option<i32> { .None }
+    fn listener_fd(_s: ipc.service.Socket) -> Option<i32> { .None }
+    fn next_deadline_ns(_s: ipc.service.Socket) -> Option<u64> { .None }
+    fn is_running(_s: ipc.service.Socket) -> bool {
+        state.with_mutex { mut s => s.running }
+    }
+    fn has_pending_writes(_s: ipc.service.Socket) -> bool { false }
+    fn subscriber_count(_s: ipc.service.Socket) -> u64 {
+        state.with_mutex { mut s =>
+            let count: u64 = 0
+            for c in s.clients {
+                if c.connected && c.subscribed { count += 1 }
+            }
+            count
+        }
+    }
+    fn poll(_s: ipc.service.Socket, _timeout_ns: Option<u64>) -> Vec<ipc.server.Event> {
+        state.with_mutex { mut s => std.mem.replace(mut s.events, []) }
+    }
+    fn reply(_s: ipc.service.Socket, id: ipc.server.RequestId, reply: ipc.server.Reply<ipc.message.ControlResponse>) {
+        state.with_mutex { mut s => reply_in(mut s, id, reply) }
+    }
+    fn publish(_s: ipc.service.Socket, response: ipc.message.ControlResponse) {
+        state.with_mutex { mut s => publish_in(mut s, response) }
+    }
+    fn stop(_s: ipc.service.Socket) {
+        state.with_mutex { mut s => stop_in(mut s, false) }
+    }
+    fn close(move s: ipc.service.Socket) {
+        let _ = ipc.service.end_socket(move s)
+        state.with_mutex { mut s => close_in(mut s) }
+    }
+
+    fn send(request: ipc.message.ControlRequest) -> ClientId {
+        state.with_mutex { mut s => send_in(mut s, request) }
+    }
+    fn send_invalid(error: str) -> ClientId {
+        state.with_mutex { mut s => send_invalid_in(mut s, error) }
+    }
+    fn receive(client: ClientId) -> Option<ipc.message.ControlResponse> {
+        state.with_mutex { mut s =>
+            let .Some(idx) = find_client(s, client.raw) else { return .None }
+            try { .Some(s.clients[idx].inbox.remove(0)?) } catch { std.NotFound { .. } => .None }
+        }
+    }
+    fn receive_all(client: ClientId) -> Vec<ipc.message.ControlResponse> {
+        state.with_mutex { mut s =>
+            let .Some(idx) = find_client(s, client.raw) else { return [] }
+            std.mem.replace(mut s.clients[idx].inbox, [])
+        }
+    }
+    fn disconnect(client: ClientId) {
+        state.with_mutex { mut s => disconnect_in(mut s, client) }
+    }
+    fn is_connected(client: ClientId) -> bool {
+        state.with_mutex { mut s =>
+            if find_client(s, client.raw) is .Some(idx) { s.clients[idx].connected } else { false }
+        }
+    }
+    fn is_subscribed(client: ClientId) -> bool {
+        state.with_mutex { mut s =>
+            if find_client(s, client.raw) is .Some(idx) { s.clients[idx].connected && s.clients[idx].subscribed } else { false }
+        }
+    }
+    fn server_running() -> bool {
+        state.with_mutex { mut s => s.running }
+    }
+    fn fail_open(err: Option<ipc.Error>) {
+        state.with_mutex { mut s => s.open_error = err.clone() }
+    }
+    fn open_path() -> Option<str> {
+        state.with_mutex { mut s => s.path.clone() }
+    }
+}

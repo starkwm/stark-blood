@@ -1,0 +1,42 @@
+/// Wire-compatible JSON control messages matching Swift `StarkIPC`.
+namespace ipc.message
+
+/// A control request sent from a client to a daemon.
+///
+/// Wire format matches Swift `StarkIPC.ControlRequest`:
+/// - `command` and `arguments` are always encoded (Swift requires `arguments` on decode).
+/// - Missing `arguments` defaults to `[]` on decode.
+/// - `value` is omitted when `.None`, and decoded as `.None` when absent or `null`.
+@derive(Eq, std.Json)
+pub struct ControlRequest {
+    pub command: str
+    pub arguments: Vec<str> = []
+    @std.Json(omit_empty)
+    pub value: Option<std.json.Value> = .None
+}
+
+/// A control response sent from a daemon back to a client.
+///
+/// Wire format matches Swift `StarkIPC.ControlResponse`:
+/// - `ok` is always encoded and required on decode.
+/// - `value` and `error` are omitted when `.None`, and decoded as `.None` when absent or `null`.
+@derive(Eq, std.Json)
+pub struct ControlResponse {
+    pub ok: bool
+    @std.Json(omit_empty)
+    pub value: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None
+}
+
+pub fn ControlResponse.success() -> ControlResponse {
+    ControlResponse { ok: true, value: .None, error: .None }
+}
+
+pub fn ControlResponse.with_value(move value: std.json.Value) -> ControlResponse {
+    ControlResponse { ok: true, value: .Some(move value), error: .None }
+}
+
+pub fn ControlResponse.failure(message: str) -> ControlResponse {
+    ControlResponse { ok: false, value: .None, error: .Some(message.clone()) }
+}

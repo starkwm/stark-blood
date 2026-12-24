@@ -1,0 +1,262 @@
+/// Synchronous Unix-domain socket client with newline-delimited JSON framing.
+namespace ipc.client
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000
+pub const MAX_RESPONSE_BYTES: u64 = 1_048_576
+priv const READ_CHUNK_BYTES: u64 = 8_192
+priv const CLIENT_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Connection options for `Client.connect_with`.
+pub struct Options {
+    pub path: str
+    pub service_name: str = "server"
+    pub streaming: bool = false
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+}
+
+/// A synchronous connection to a Unix-domain control socket. It must be closed.
+pub linear struct Client {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv pending: std.bytes.Bytes
+    priv events: Vec<std.sys.PollEvent>
+    priv streaming: bool
+    priv timeout_ns: u64
+}
+
+/// Connects to the control socket at `path` using the given options.
+pub fn Client.connect_with(options: Options) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { ipc.Error } {
+    ipc.validate_path(options.path)?
+    let fd = try { std.sys.Unix.connect(options.path)? } catch {
+        std.sys.IoError { kind, .. } => fail ipc.Error.ConnectFailed {
+            service_name: options.service_name.clone()
+            message: ipc.io_kind_message(kind)
+        }
+    }
+    let nb_err: Option<ipc.Error> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(ipc.Error.ConnectFailed {
+            service_name: options.service_name.clone()
+            message: ipc.io_kind_message(kind)
+        })
+    }
+    if nb_err is .Some(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail ipc.Error.Io { message: ipc.io_kind_message(kind) }
+        }
+    }
+    let reg_err: Option<ipc.Error> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), CLIENT_TOKEN, std.sys.Interest.of(.Readable))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(ipc.Error.Io { message: ipc.io_kind_message(kind) })
+    }
+    if reg_err is .Some(err) {
+        close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    Client {
+        fd: move fd
+        poller: move poller
+        pending: std.bytes.Bytes.new()
+        events: []
+        streaming: options.streaming
+        timeout_ns: options.timeout_ms * 1_000_000
+    }
+}
+
+/// Connects to `path` with explicit service name, streaming mode, and timeout in milliseconds.
+pub fn Client.connect(path: str, service_name: str, streaming: bool, timeout_ms: u64) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { ipc.Error } {
+    Client.connect_with(Options { path: path.clone(), service_name: service_name.clone(), streaming, timeout_ms })?
+}
+
+/// Encodes `value` as one newline-delimited JSON line and writes it before the send timeout.
+pub fn Client.send<T: std.Json>(mut c: Client, value: T) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    let encoded = std.json.encode<T>(value)
+    let tx = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    tx.push_str(encoded)
+    tx.push_byte('\n')
+    c.send_bytes(tx)?
+}
+
+/// Encodes and sends a `ControlRequest`.
+pub fn Client.send_request(mut c: Client, request: ipc.message.ControlRequest) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    c.send<ipc.message.ControlRequest>(request)?
+}
+
+/// Writes raw bytes to the socket before the send timeout.
+pub fn Client.send_raw(mut c: Client, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    let tx = std.bytes.Bytes.with_capacity(bytes.len)
+    tx.push_bytes(bytes)
+    c.send_bytes(tx)?
+}
+
+priv fn Client.send_bytes(mut c: Client, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    let deadline = std.sys.Clock.now() + c.timeout_ns
+    let offset: u64 = 0
+    let writable_armed = false
+    while offset < tx.len() {
+        let sent: Option<u64> = try {
+            .Some(std.sys.Net.send_from(c.fd, tx, offset)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .None
+                } else {
+                    if writable_armed { restore_readable(mut c) }
+                    fail ipc.Error.WriteFailed { message: "Socket write failed." }
+                }
+            }
+        }
+        if sent is .Some(n) {
+            if n == 0 {
+                if writable_armed { restore_readable(mut c) }
+                fail ipc.Error.WriteFailed { message: "Socket write failed." }
+            }
+            offset += n
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if writable_armed { restore_readable(mut c) }
+            fail ipc.Error.WriteFailed { message: "Socket write timed out." }
+        }
+        if !writable_armed {
+            try {
+                std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), CLIENT_TOKEN, std.sys.Interest.of(.Writable))?
+            } catch {
+                std.sys.IoError { kind, .. } => fail ipc.Error.WriteFailed { message: ipc.io_kind_message(kind) }
+            }
+            writable_armed = true
+        }
+        let left = deadline - now
+        let ready = try {
+            std.sys.Poll.wait(mut c.poller, mut c.events, .Some(left))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                restore_readable(mut c)
+                fail ipc.Error.WriteFailed { message: ipc.io_kind_message(kind) }
+            }
+        }
+        if ready == 0 && !c.poller.was_interrupted() {
+            restore_readable(mut c)
+            fail ipc.Error.WriteFailed { message: "Socket write timed out." }
+        }
+    }
+    if writable_armed { restore_readable(mut c) }
+}
+
+priv fn restore_readable(mut c: Client) needs { std.sys.Poll } {
+    let ok = try {
+        std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), CLIENT_TOKEN, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = ok
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let ok = try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = ok
+}
+
+/// Reads and decodes one JSON response line.
+pub fn Client.receive<T: std.Json>(mut c: Client) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    let line = c.receive_line()?
+    try {
+        std.json.decode_bytes<T>(line)?
+    } catch {
+        std.json.Bad { .. } => fail ipc.Error.DecodeFailed { message: "Invalid JSON response." }
+    }
+}
+
+/// Reads and decodes one `ControlResponse`.
+pub fn Client.receive_response(mut c: Client) -> ipc.message.ControlResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    c.receive<ipc.message.ControlResponse>()?
+}
+
+/// Reads one newline-delimited line without its trailing `\n`, preserving the original bytes.
+pub fn Client.receive_line(mut c: Client) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ipc.Error } {
+    let deadline: Option<u64> = if c.streaming { .None } else { .Some(std.sys.Clock.now() + c.timeout_ns) }
+    loop {
+        if find_newline(c.pending.view_of()) is .Some(nl) {
+            if nl + 1 > MAX_RESPONSE_BYTES { fail ipc.Error.ResponseTooLarge }
+            return take_line(mut c.pending, nl)
+        }
+        if c.pending.len() > MAX_RESPONSE_BYTES { fail ipc.Error.ResponseTooLarge }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(c.fd, mut c.pending, READ_CHUNK_BYTES)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { .None } else { fail ipc.Error.ClosedOrTimedOut }
+            }
+        }
+        if got is .Some(n) {
+            if n == 0 { fail ipc.Error.ClosedOrTimedOut }
+            continue
+        }
+        let wait_ns: Option<u64> = if deadline is .Some(dl) {
+            let now = std.sys.Clock.now()
+            if now >= dl { fail ipc.Error.ClosedOrTimedOut }
+            .Some(dl - now)
+        } else {
+            .None
+        }
+        let ready = try {
+            std.sys.Poll.wait(mut c.poller, mut c.events, wait_ns)?
+        } catch {
+            std.sys.IoError { .. } => fail ipc.Error.ClosedOrTimedOut
+        }
+        if ready == 0 && !c.poller.was_interrupted() {
+            fail ipc.Error.ClosedOrTimedOut
+        }
+    }
+}
+
+/// Closes the underlying socket and readiness queue.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { fd, poller, pending, events, streaming, timeout_ns } = move c
+    let _ = pending
+    let _ = events
+    let _ = streaming
+    let _ = timeout_ns
+    let dereg = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = dereg
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len {
+        if bytes[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_line(mut pending: std.bytes.Bytes, nl: u64) -> Vec<u8> {
+    let view = pending.view_of()
+    let line: Vec<u8> = Vec.with_capacity<u8>(nl)
+    for i in 0..nl { line.push(view[i]) }
+    let rest_start = nl + 1
+    let rest_len = view.len - rest_start
+    let remaining = std.bytes.Bytes.with_capacity(rest_len)
+    if rest_len > 0 {
+        remaining.push_bytes(view[rest_start..view.len])
+    }
+    pending = move remaining
+    line
+}

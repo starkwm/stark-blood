@@ -1,0 +1,143 @@
+/// Minimal POSIX symbols not exposed by `std.sys`.
+namespace ipc.posix
+
+pub const S_IFMT: u16 = 0o170000
+pub const S_IFSOCK: u16 = 0o140000
+pub const MODE_OWNER_RW: u32 = 0o600
+
+@derive(Copy, Eq, Show)
+pub struct PathStat {
+    pub mode: u16
+    pub uid: u32
+    pub dev: u64
+    pub ino: u64
+}
+
+pub fn PathStat.is_socket(st: PathStat) -> bool {
+    (st.mode & S_IFMT) == S_IFSOCK
+}
+
+/// Darwin `struct kevent` (32 bytes), used to expose a single pollable `kqueue` descriptor
+/// for `macos.loop.MainLoop.watch`.
+@repr(C) @derive(Copy)
+pub struct Kevent {
+    ident: u64 = 0
+    filter: i16 = 0
+    flags: u16 = 0
+    fflags: u32 = 0
+    data: i64 = 0
+    udata: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Timespec {
+    seconds: i64 = 0
+    nanoseconds: i64 = 0
+}
+
+pub shareable extern service Posix {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn getuid() -> u32 = "getuid"
+    fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat"
+    fn kqueue() -> i32 = "kqueue"
+    fn kevent_change(kq: i32, change: Kevent, nchanges: i32, events: u64, nevents: i32, timeout: u64) -> i32 = "kevent"
+    fn kevent_poll(kq: i32, changes: u64, nchanges: i32, mut event: Kevent, nevents: i32, timeout: Timespec) -> i32 = "kevent"
+    fn close_raw(fd: i32) -> i32 = "close"
+}
+
+pub fn current_uid() -> u32 needs { Posix } {
+    Posix.getuid()
+}
+
+/// Inspects the filesystem entry at `path` without following symlinks. Returns `.None` if absent.
+pub fn lstat_path(path: str) -> Option<PathStat> needs { Posix } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let st = std.sys.zero_stat()
+        try {
+            let _ = Posix.lstat(cpath, mut st)?
+            .Some(PathStat {
+                mode: std.sys.stat_mode(st),
+                uid: std.sys.stat_uid(st),
+                dev: std.sys.stat_dev(st),
+                ino: std.sys.stat_ino(st),
+            })
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return .None }
+                fail std.sys.IoError { kind: .Other { code }, path: path.clone() }
+            }
+        }
+    }
+}
+
+/// Applies POSIX permission bits `mode` to `path`.
+pub fn chmod_path(path: str, mode: u32) needs { Posix } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        try {
+            let _ = Posix.chmod(cpath, mode)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: path.clone() }
+        }
+    }
+}
+
+/// Opens a kqueue descriptor for `MainLoop.watch`, returning `.None` if creation fails.
+pub fn open_kqueue() -> Option<i32> needs { Posix } {
+    let kq = Posix.kqueue()
+    if kq < 0 { .None } else { .Some(kq) }
+}
+
+pub fn close_kqueue(kq: i32) needs { Posix } {
+    let _ = Posix.close_raw(kq)
+}
+
+pub fn kqueue_add_read(kq: i32, fd: i32) needs { Posix } {
+    let ev = Kevent {
+        ident: fd.to_u64()
+        filter: std.os.EVFILT_READ
+        flags: std.os.EV_ADD | std.os.EV_ENABLE | std.os.EV_CLEAR
+    }
+    let _ = Posix.kevent_change(kq, ev, 1, 0, 0, 0)
+}
+
+pub fn kqueue_del_read(kq: i32, fd: i32) needs { Posix } {
+    let ev = Kevent {
+        ident: fd.to_u64()
+        filter: std.os.EVFILT_READ
+        flags: std.os.EV_DELETE
+    }
+    let _ = Posix.kevent_change(kq, ev, 1, 0, 0, 0)
+}
+
+pub fn kqueue_add_write(kq: i32, fd: i32) needs { Posix } {
+    let ev = Kevent {
+        ident: fd.to_u64()
+        filter: std.os.EVFILT_WRITE
+        flags: std.os.EV_ADD | std.os.EV_ENABLE | std.os.EV_CLEAR
+    }
+    let _ = Posix.kevent_change(kq, ev, 1, 0, 0, 0)
+}
+
+pub fn kqueue_del_write(kq: i32, fd: i32) needs { Posix } {
+    let ev = Kevent {
+        ident: fd.to_u64()
+        filter: std.os.EVFILT_WRITE
+        flags: std.os.EV_DELETE
+    }
+    let _ = Posix.kevent_change(kq, ev, 1, 0, 0, 0)
+}
+
+/// Non-blocking drain of pending wake events on `kq` before reading/writing sockets.
+pub fn drain_kqueue(kq: i32) needs { Posix } {
+    let zero = Timespec { seconds: 0, nanoseconds: 0 }
+    for _ in 0..64 {
+        let ev = Kevent {}
+        if Posix.kevent_poll(kq, 0, 0, mut ev, 1, zero) <= 0 { break }
+    }
+}

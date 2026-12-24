@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds external consumers against the last commit of `macos` and `configuration`.
+# Builds external consumers against the last commit of `macos`, `configuration`, and `ipc`.
 # Some compiler rules only apply across the external package boundary.
 set -eu
 
@@ -63,3 +63,179 @@ EOF
 "$blood" check
 "$blood" test
 "$blood" build config_check.main -o config_check
+
+cd "$work"
+"$blood" new ipc_check
+cd ipc_check
+cat > main.blood <<'EOF'
+namespace ipc_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ipc.Live } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            let res = try run_once(args[0])
+            if res.is_err() { return 1 }
+        }
+        0
+    }
+}
+
+priv fn run_once(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.service.ControlSocket } fails { ipc.Error } {
+    let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: path.clone() })?
+    defer ipc.service.ControlSocket.close(move sock)
+    let _ = ipc.service.ControlSocket.poll_fd(sock)
+    let client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone() })?
+    defer ipc.client.Client.close(move client)
+    client.send_request(ipc.message.ControlRequest { command: "ping" })?
+    for ev in ipc.service.ControlSocket.poll(sock, .Some(0))? {
+        if ev is .Request { id, .. } {
+            ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                response: ipc.message.ControlResponse.success()
+                after_flush: .Stop
+            })
+        }
+    }
+    let _ = client.receive_response()?
+}
+
+test "external ipc fake bus roundtrip" {
+    provide { ipc.fake.Bus } {
+        let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: "/tmp/ext.sock" })?
+        defer ipc.service.ControlSocket.close(move sock)
+        let c = ipc.fake.Control.send(ipc.message.ControlRequest { command: "ping" })
+        for ev in ipc.service.ControlSocket.poll(sock, .Some(0))? {
+            if ev is .Request { id, .. } {
+                ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                    response: ipc.message.ControlResponse.success()
+                })
+            }
+        }
+        assert ipc.fake.Control.receive(c) == .Some(ipc.message.ControlResponse.success())
+    }
+}
+EOF
+"$blood" pkg add "file://$root" --name=ipc --path=pkg/ipc --rev="$rev" --caps=Clock,Fs,Net --allow-ffi
+"$blood" pkg lock
+"$blood" check
+"$blood" test
+"$blood" build ipc_check.main -o ipc_check
+./ipc_check "$work/ext.sock"
+
+cd "$work"
+"$blood" new ipc_loop_check
+cd ipc_loop_check
+cat > main.blood <<'EOF'
+namespace ipc_loop_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ipc.Live, macos.Live, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            let ok: Option<()> = try run_loop(args[0])
+            if ok is .None { return 1 }
+        }
+        0
+    }
+}
+
+priv fn push_client(ch: std.sync.Channel<ipc.client.Client>, move c: ipc.client.Client) needs { std.sys.Net, std.sys.Poll } {
+    match move ch.try_send(move c) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => ipc.client.Client.close(move item)
+    }
+}
+
+priv fn close_channel(move ch: std.sync.Channel<ipc.client.Client>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Channel.close_drain(move ch) { move c => ipc.client.Client.close(move c) }
+}
+
+priv fn run_loop(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ipc.service.ControlSocket, macos.loop.MainLoop } fails { ipc.Error, macos.loop.Error } {
+    let l = macos.loop.MainLoop.open()?
+    defer macos.loop.MainLoop.close(move l)
+
+    let sock = ipc.service.ControlSocket.open(ipc.server.Config { path: path.clone() })?
+    defer ipc.service.ControlSocket.close(move sock)
+    let .Some(pfd) = ipc.service.ControlSocket.poll_fd(sock) else { fail ipc.Error.Io { message: "missing poll_fd" } }
+    macos.loop.MainLoop.watch(l, pfd)?
+    defer macos.loop.MainLoop.unwatch(l, pfd)
+
+    let big_bytes = std.bytes.Bytes.with_capacity(800_000)
+    for _ in 0..800_000 { big_bytes.push_byte('z') }
+    let payload = std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move big_bytes))
+
+    let ch = std.sync.Channel.new<ipc.client.Client>(1)
+    defer close_channel(move ch)
+    {
+        let c = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 5_000 })?
+        push_client(ch, move c)
+    }
+
+    scope {
+        let t = fork {
+            let got_c = try ch.recv()
+            match move got_c {
+                .Ok(c) => {
+                    let req = r#"{"command":"stop","arguments":[]}"#
+                    let r = if (try c.send_raw(req[0..5])).is_err() {
+                        Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "p1" })
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(30))
+                        let rest = std.bytes.Bytes.new()
+                        rest.push_str(req[5..req.len()])
+                        rest.push_byte('\n')
+                        if (try c.send_raw(rest.view_of())).is_err() {
+                            Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "p2" })
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(30))
+                            try c.receive_response()
+                        }
+                    }
+                    ipc.client.Client.close(move c)
+                    r
+                }
+                .Err(_) => Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut)
+            }
+        }
+
+        let saw_stopped = false
+        for _ in 0..400 {
+            if saw_stopped { break }
+            let ev_res = try macos.loop.MainLoop.next(l, .Some(3_000_000_000))
+            let ev = match ev_res {
+                .Ok(e) => e
+                .Err(_) => break
+            }
+            if ev is .None { break }
+            let poll_res = try ipc.service.ControlSocket.poll(sock, .Some(0))
+            let events = match poll_res {
+                .Ok(evs) => evs
+                .Err(_) => break
+            }
+            for sev in events {
+                match sev {
+                    .Request { id, .. } => {
+                        ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
+                            response: ipc.message.ControlResponse.with_value(.Str { value: payload.clone() })
+                            after_flush: .Stop
+                        })
+                    }
+                    .Stopped => { saw_stopped = true }
+                    _ => {}
+                }
+            }
+        }
+
+        let resp = std.tasks.Task.join_ok(move t)
+        if !saw_stopped || resp != .Ok(ipc.message.ControlResponse.with_value(.Str { value: payload })) {
+            fail ipc.Error.Io { message: "MainLoop integration failed" }
+        }
+    }
+}
+EOF
+"$blood" pkg add "file://$root" --name=macos --path=pkg/macos --rev="$rev" \
+  --allow-ffi --allow-callback stark_macos_app_changed --allow-callback stark_macos_layout_changed --allow-callback stark_macos_ready --allow-callback stark_macos_tap
+"$blood" pkg add "file://$root" --name=ipc --path=pkg/ipc --rev="$rev" --caps=Clock,Fs,Net --allow-ffi
+"$blood" pkg lock
+"$blood" build ipc_loop_check.main -o ipc_loop_check
+./ipc_loop_check "$work/loop.sock"
