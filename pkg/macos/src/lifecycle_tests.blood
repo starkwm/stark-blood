@@ -1,0 +1,21 @@
+namespace macos.lifecycle
+
+test "lifecycle batches preserve order and stop at unobserve" {
+    provide { macos.fake.Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        assert Lifecycle.prohibit_activation()
+        assert macos.fake.Control.activation_prohibited()
+        macos.fake.Control.lifecycle(.WillSleep)
+        let fd = Lifecycle.observe(l)?
+        let events: Vec<Event> = [.Hidden(42), .Unhidden(42), .SpaceChanged, .WillSleep, .DidWake, .SessionResigned, .SessionActive, .DisplaysChanged]
+        for e in events { macos.fake.Control.lifecycle(e) }
+        assert macos.loop.MainLoop.next(l, .None)? == .Some(.Ready(fd))
+        assert Lifecycle.drain(l) == events
+        macos.fake.Control.lifecycle(.WillSleep)
+        Lifecycle.unobserve(l)
+        macos.fake.Control.lifecycle(.DidWake)
+        assert macos.loop.MainLoop.next(l, .None)? is .None
+        assert Lifecycle.drain(l).is_empty()
+    }
+}

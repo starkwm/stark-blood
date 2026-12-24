@@ -13,7 +13,8 @@ const HOTKEYS: u64 = 4
 const APP_OBSERVER: u64 = 5
 /// Owned by `macos.keyboard`: 1 while the layout is observed.
 const LAYOUT_OBSERVED: u64 = 6
-priv const STATE_WORDS: u64 = 7
+const LIFECYCLE: u64 = 7
+priv const STATE_WORDS: u64 = 8
 
 // An event's words: next, kind, and three values that depend on the kind.
 const HOTKEY: u64 = 0
@@ -35,6 +36,7 @@ fn state_new() -> u64 needs { macos.system.Mac } { macos.system.words(STATE_WORD
 fn state_free(state: u64) needs { macos.system.Mac } {
     macos.hotkeys.stop(state)
     macos.apps.stop(state)
+    macos.lifecycle.stop(state)
     macos.keyboard.stop(state)
     while macos.system.word(state, WATCHES) != 0 { drop_watch(state, macos.system.word(state, WATCHES), WATCHES, state) }
     let timer = macos.system.word(state, TIMERS)

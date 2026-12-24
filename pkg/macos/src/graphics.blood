@@ -1,0 +1,80 @@
+namespace macos.graphics
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Color { pub r: f64, pub g: f64, pub b: f64, pub a: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum Style { Square, Round { outer: f64, inner: f64 } }
+
+@derive(Copy, Eq, Show)
+pub struct Error {}
+
+pub linear struct Context { priv raw: u64, priv size: u64, priv width: u64 }
+
+pub extern service CG {
+    fn bitmap(width: u32, height: u32) -> u64 = "stark_macos_bitmap"
+    fn pixels(ctx: u64, offset: u64, mut out: [u8]) = "stark_macos_pixels"
+    fn ring(ctx: u64, outer: macos.system.CRect, inner: macos.system.CRect, outside: f64, inside: f64, color: Color) -> i32 = "stark_macos_ring"
+    fn save(ctx: u64) = "CGContextSaveGState"
+    fn restore(ctx: u64) = "CGContextRestoreGState"
+    fn clear(ctx: u64, move rect: macos.system.CRect) = "CGContextClearRect"
+    fn clip(ctx: u64, move rect: macos.system.CRect) = "CGContextClipToRect"
+    fn translate(ctx: u64, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(ctx: u64, x: f64, y: f64) = "CGContextScaleCTM"
+    fn flush(ctx: u64) = "CGContextFlush"
+    fn release(ctx: u64) = "CGContextRelease"
+}
+
+priv fn rect(r: macos.Rect) -> macos.system.CRect {
+    macos.system.CRect { x: r.x, y: r.y, width: r.width, height: r.height }
+}
+
+pub fn create_bitmap(width: u32, height: u32) -> Context needs { CG } fails { Error } {
+    let raw = CG.bitmap(width, height)
+    if raw == 0 { fail Error {} }
+    Context { raw, width: width.to_u64(), size: width.to_u64() * height.to_u64() * 4 }
+}
+
+/// Transfers one owned CGContext reference. The caller must never release or adopt it again.
+pub fn adopt(raw: u64) -> Context fails { Error } {
+    if raw == 0 { fail Error {} }
+    Context { raw, width: 0, size: 0 }
+}
+
+pub fn Context.close(move c: Context) needs { CG } {
+    let Context { raw, .. } = move c
+    CG.release(raw)
+}
+
+pub fn Context.save(c: Context) needs { CG } { CG.save(c.raw) }
+pub fn Context.restore(c: Context) needs { CG } { CG.restore(c.raw) }
+pub fn Context.clear(c: Context, r: macos.Rect) needs { CG } { CG.clear(c.raw, rect(r)) }
+pub fn Context.clip(c: Context, r: macos.Rect) needs { CG } { CG.clip(c.raw, rect(r)) }
+pub fn Context.translate(c: Context, x: f64, y: f64) needs { CG } { CG.translate(c.raw, x, y) }
+pub fn Context.scale(c: Context, x: f64, y: f64) needs { CG } { CG.scale(c.raw, x, y) }
+pub fn Context.flush(c: Context) needs { CG } { CG.flush(c.raw) }
+
+pub fn Context.fill_ring(c: Context, outer: macos.Rect, inner: macos.Rect, style: Style, color: Color) needs { CG } fails { Error } {
+    if !outer.is_valid() || !inner.is_valid() { fail Error {} }
+    let (outside, inside): (f64, f64) = match style {
+        .Square => (0.0, 0.0)
+        .Round { outer: a, inner: b } => (a, b)
+    }
+    if !std.f64.is_finite(outside) || !std.f64.is_finite(inside) || outside < 0.0 || inside < 0.0 { fail Error {} }
+    if CG.ring(c.raw, rect(outer), rect(inner), outside, inside, color) == 0 { fail Error {} }
+}
+
+priv fn copy_pixels(c: Context, offset: u64, count: u64) -> Vec<u8> needs { CG } {
+    let out = Vec.with_capacity<u8>(count)
+    for _ in 0..count { out.push(0) }
+    if count > 0 { CG.pixels(c.raw, offset, mut out.items.slice_mut(0, count)) }
+    out
+}
+
+/// Premultiplied sRGB RGBA8 in memory row order. Empty for window contexts.
+pub fn Context.bytes(c: Context) -> Vec<u8> needs { CG } { copy_pixels(c, 0, c.size) }
+
+pub fn Context.pixel(c: Context, x: u32, y: u32) -> Option<Vec<u8>> needs { CG } {
+    if x.to_u64() >= c.width || y.to_u64() >= c.size / 4 / c.width { return .None }
+    .Some(copy_pixels(c, (y.to_u64() * c.width + x.to_u64()) * 4, 4))
+}

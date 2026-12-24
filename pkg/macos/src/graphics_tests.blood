@@ -1,0 +1,38 @@
+namespace macos.graphics
+
+priv fn draw(c: Context, style: Style, tile: macos.Rect) needs { CG } fails { Error } {
+    let bounds = macos.Rect { x: 0.0, y: 0.0, width: tile.width, height: tile.height }
+    c.save()
+    defer c.restore()
+    c.clear(bounds)
+    c.clip(bounds)
+    c.translate(-tile.x, -tile.y)
+    c.fill_ring(macos.Rect { x: 2.0, y: 2.0, width: 48.0, height: 38.0 },
+        macos.Rect { x: 6.0, y: 6.0, width: 40.0, height: 30.0 }, style,
+        Color { r: 1.0, g: 0.0, b: 128.0 / 255.0, a: 128.0 / 255.0 })?
+    c.flush()
+}
+
+test "premultiplied rings leave the center and margin clear and clip the translated right edge" {
+    provide { CG } {
+        let styles: Vec<Style> = [.Square, .Round { outer: 12.0, inner: 8.0 }]
+        for style in styles {
+            let c = create_bitmap(52, 42)?
+            defer Context.close(move c)
+            let clear: Vec<u8> = [0, 0, 0, 0]
+            let ink: Vec<u8> = [128, 0, 64, 128]
+            draw(c, style, macos.Rect { x: 0.0, y: 0.0, width: 52.0, height: 42.0 })?
+            assert c.pixel(26, 21) == .Some(clear.clone())
+            assert c.pixel(0, 21) == .Some(clear.clone())
+            assert c.pixel(3, 21) == .Some(ink.clone())
+            assert c.pixel(3, 3) == .Some(if style == .Square { ink.clone() } else { clear.clone() })
+            assert c.pixel(52, 0) is .None
+            assert c.bytes().len() == 52 * 42 * 4
+            c.clear(macos.Rect { x: 0.0, y: 0.0, width: 52.0, height: 42.0 })
+            draw(c, style, macos.Rect { x: 45.0, y: 15.0, width: 3.0, height: 10.0 })?
+            assert c.pixel(1, 36) == .Some(ink.clone())
+            assert c.pixel(3, 36) == .Some(clear.clone())
+            assert c.pixel(1, 31) == .Some(clear.clone())
+        }
+    }
+}

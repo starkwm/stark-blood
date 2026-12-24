@@ -21,6 +21,7 @@ Package {
             "kCFTypeDictionaryKeyCallBacks",
             "kCFTypeDictionaryValueCallBacks",
             "CGDisplay*",
+            "CGContext*",
             "CGEvent*",
             "CGGetActiveDisplayList",
             "CGGetDisplaysWithRect",
@@ -43,7 +44,7 @@ Package {
             "write",
         ]
         macos: Link {
-            c_sources: ["src/ax_shim.c"]
+            c_sources: ["src/ax_shim.c", "src/lifecycle.c", "src/graphics.c"]
             frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreFoundation", "CoreGraphics"]
         }
     }
