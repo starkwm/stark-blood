@@ -1,0 +1,162 @@
+/// The live SkyLight backend. Loads `/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight`
+/// dynamically with `dlopen`/`dlsym`, invokes the 6 private symbols through the C trampoline in
+/// `skylight_call.c`, and calls `dlclose` on teardown.
+///
+/// The internal mutex guards one-time `dlopen`/`dlsym` initialization; callers should invoke
+/// `skylight.spaces.Spaces` on the main thread.
+namespace skylight.system
+
+/// `RTLD_NOW | RTLD_LOCAL` on macOS (`0x2 | 0x4`).
+priv const RTLD_NOW_LOCAL: i32 = 6
+/// Space selector `0x7` includes all Space kinds.
+priv const ALL_SPACES_SELECTOR: i32 = 7
+
+priv const SLOT_LIBRARY: u64 = 0
+priv const SLOT_MAIN_CONNECTION: u64 = 1
+priv const SLOT_COPY_DISPLAY_SPACES: u64 = 2
+priv const SLOT_GET_ACTIVE_SPACE: u64 = 3
+priv const SLOT_GET_CURRENT_SPACE: u64 = 4
+priv const SLOT_GET_SPACE_TYPE: u64 = 5
+priv const SLOT_COPY_SPACES_FOR_WINDOWS: u64 = 6
+priv const HANDLE_WORDS: u64 = 7
+
+@derive(Copy)
+priv struct Handles {
+    library: u64
+    main_connection: u64
+    copy_display_spaces: u64
+    get_active_space: u64
+    get_current_space: u64
+    get_space_type: u64
+    copy_spaces_for_windows: u64
+}
+
+fn open_library(path: std.ffi.CStr) -> u64 needs { Sys } fails { skylight.error.Error } {
+    let handle = Sys.dlopen(path, RTLD_NOW_LOCAL)
+    if handle == 0 { fail .FrameworkUnavailable(last_dlerror()) }
+    handle
+}
+
+fn resolve_symbol(library: u64, c_name: std.ffi.CStr, name: str) -> u64 needs { Sys } fails { skylight.error.Error } {
+    let sym = Sys.dlsym(library, c_name)
+    if sym == 0 { fail .SymbolUnavailable(name.clone()) }
+    sym
+}
+
+fn open_handles() -> Handles needs { Sys } fails { skylight.error.Error } {
+    let library = open_library(c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")?
+    errdefer close_library(library)
+    let main_connection = resolve_symbol(library, c"SLSMainConnectionID", "SLSMainConnectionID")?
+    let copy_display_spaces = resolve_symbol(library, c"SLSCopyManagedDisplaySpaces", "SLSCopyManagedDisplaySpaces")?
+    let get_active_space = resolve_symbol(library, c"SLSGetActiveSpace", "SLSGetActiveSpace")?
+    let get_current_space = resolve_symbol(library, c"SLSManagedDisplayGetCurrentSpace", "SLSManagedDisplayGetCurrentSpace")?
+    let get_space_type = resolve_symbol(library, c"SLSSpaceGetType", "SLSSpaceGetType")?
+    let copy_spaces_for_windows = resolve_symbol(library, c"SLSCopySpacesForWindows", "SLSCopySpacesForWindows")?
+    Handles {
+        library
+        main_connection
+        copy_display_spaces
+        get_active_space
+        get_current_space
+        get_space_type
+        copy_spaces_for_windows
+    }
+}
+
+priv fn close_library(library: u64) needs { Sys } {
+    if library != 0 { let _ = Sys.dlclose(library) }
+}
+
+priv fn alloc_slot() -> u64 needs { Loader } {
+    Loader.alloc_slot(HANDLE_WORDS)
+}
+
+priv fn close_slot(slot: u64) needs { Loader } {
+    Loader.close_slot(slot)
+}
+
+priv fn read_slot(slot: u64) -> Handles needs { Sys } {
+    Handles {
+        library: word(slot, SLOT_LIBRARY)
+        main_connection: word(slot, SLOT_MAIN_CONNECTION)
+        copy_display_spaces: word(slot, SLOT_COPY_DISPLAY_SPACES)
+        get_active_space: word(slot, SLOT_GET_ACTIVE_SPACE)
+        get_current_space: word(slot, SLOT_GET_CURRENT_SPACE)
+        get_space_type: word(slot, SLOT_GET_SPACE_TYPE)
+        copy_spaces_for_windows: word(slot, SLOT_COPY_SPACES_FOR_WINDOWS)
+    }
+}
+
+priv fn write_slot(slot: u64, h: Handles) needs { Sys } {
+    set_word(slot, SLOT_LIBRARY, h.library)
+    set_word(slot, SLOT_MAIN_CONNECTION, h.main_connection)
+    set_word(slot, SLOT_COPY_DISPLAY_SPACES, h.copy_display_spaces)
+    set_word(slot, SLOT_GET_ACTIVE_SPACE, h.get_active_space)
+    set_word(slot, SLOT_GET_CURRENT_SPACE, h.get_current_space)
+    set_word(slot, SLOT_GET_SPACE_TYPE, h.get_space_type)
+    set_word(slot, SLOT_COPY_SPACES_FOR_WINDOWS, h.copy_spaces_for_windows)
+}
+
+priv fn ensure_handles(slot: u64) -> Handles needs { Sys } fails { skylight.error.Error } {
+    if slot == 0 { fail .FrameworkUnavailable("out of memory") }
+    Sys.lock()
+    defer Sys.unlock()
+    if word(slot, SLOT_LIBRARY) != 0 { return read_slot(slot) }
+    let loaded = open_handles()?
+    write_slot(slot, loaded)
+    loaded
+}
+
+priv fn connection_id(h: Handles) -> i32 needs { Sys } fails { skylight.error.Error } {
+    let cid = Sys.sls_main_connection_id(h.main_connection)
+    if cid == 0 { fail .ConnectionUnavailable }
+    cid
+}
+
+pub layer Backend.Live: Backend needs { Loader, Sys } {
+    let slot: u64 = alloc_slot()
+    defer close_slot(slot)
+
+    fn display_spaces() -> Vec<skylight.parser.RawValue> fails { skylight.error.Error } {
+        let h = ensure_handles(slot)?
+        let cid = connection_id(h)?
+        let cf = Sys.sls_copy_managed_display_spaces(h.copy_display_spaces, cid)
+        if cf == 0 { fail .QueryFailed("SLSCopyManagedDisplaySpaces") }
+        defer Sys.cf_release(cf)
+        let .Some(values) = decode_cf_array(cf) else { fail .MalformedResponse("displays") }
+        values
+    }
+    fn active_space() -> u64 fails { skylight.error.Error } {
+        let h = ensure_handles(slot)?
+        let cid = connection_id(h)?
+        Sys.sls_get_active_space(h.get_active_space, cid)
+    }
+    fn current_space(display: str) -> u64 fails { skylight.error.Error } {
+        let h = ensure_handles(slot)?
+        let cid = connection_id(h)?
+        let cf_name = cf_string(display)
+        if cf_name == 0 { fail .QueryFailed("SLSManagedDisplayGetCurrentSpace") }
+        defer Sys.cf_release(cf_name)
+        Sys.sls_managed_display_get_current_space(h.get_current_space, cid, cf_name)
+    }
+    fn space_type(space: u64) -> i32 fails { skylight.error.Error } {
+        let h = ensure_handles(slot)?
+        let cid = connection_id(h)?
+        Sys.sls_space_get_type(h.get_space_type, cid, space)
+    }
+    fn spaces_for_window(window_id: u32) -> Vec<skylight.parser.RawValue> fails { skylight.error.Error } {
+        let h = ensure_handles(slot)?
+        let cid = connection_id(h)?
+        let num = cf_number_i64(window_id.to_i64())
+        if num == 0 { fail .QueryFailed("SLSCopySpacesForWindows") }
+        defer Sys.cf_release(num)
+        let windows = cf_array_single(num)
+        if windows == 0 { fail .QueryFailed("SLSCopySpacesForWindows") }
+        defer Sys.cf_release(windows)
+        let cf = Sys.sls_copy_spaces_for_windows(h.copy_spaces_for_windows, cid, ALL_SPACES_SELECTOR, windows)
+        if cf == 0 { fail .QueryFailed("SLSCopySpacesForWindows") }
+        defer Sys.cf_release(cf)
+        let .Some(values) = decode_cf_array(cf) else { fail .MalformedResponse("spaces") }
+        values
+    }
+}

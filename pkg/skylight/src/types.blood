@@ -1,0 +1,98 @@
+/// Values describing macOS WindowServer Spaces and managed displays.
+namespace skylight.types
+
+/// A WindowServer Space identifier, not a Mission Control index.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpaceId { pub value: u64 }
+
+/// An opaque managed display identifier. It may be `"Main"` rather than a UUID.
+@derive(Eq, Hash, Show)
+pub struct DisplayId { pub value: str }
+
+/// Known Space types and any values introduced by a newer WindowServer.
+@derive(Copy, Eq, Show)
+pub enum SpaceType {
+    Desktop
+    Fullscreen
+    Unknown(i32)
+}
+
+/// Maps a raw WindowServer Space type code (`0` = desktop, `4` = fullscreen).
+pub fn SpaceType.from_raw(raw: i32) -> SpaceType {
+    match raw {
+        0 => .Desktop
+        4 => .Fullscreen
+        _ => .Unknown(raw)
+    }
+}
+
+/// One Space on a managed display.
+@derive(Copy, Eq, Show)
+pub struct Space {
+    pub id: SpaceId
+    pub kind: SpaceType
+}
+
+/// The Spaces belonging to one managed display, in WindowServer order.
+@derive(Eq, Show)
+pub struct DisplaySpaces {
+    pub id: DisplayId
+    /// WindowServer order, including fullscreen Spaces.
+    pub spaces: Vec<Space> = []
+    /// `.None` when WindowServer does not report a current Space.
+    pub current_space_id: Option<SpaceId> = .None
+}
+
+/// Space lists and focus state from separate WindowServer queries.
+@derive(Eq, Show)
+pub struct SpaceSnapshot {
+    pub displays: Vec<DisplaySpaces> = []
+    /// The focused Space, distinct from the current Space on each display.
+    pub active_space_id: Option<SpaceId> = .None
+}
+
+/// Every Space ID across all displays, deduplicated while preserving WindowServer order.
+pub fn SpaceSnapshot.all_space_ids(snapshot: SpaceSnapshot) -> Vec<SpaceId> {
+    let seen = Set.new<SpaceId>()
+    let ids: Vec<SpaceId> = []
+    for display in snapshot.displays {
+        for space in display.spaces {
+            if seen.insert(space.id) { ids.push(space.id) }
+        }
+    }
+    ids
+}
+
+/// The current Space ID on each display that reports one.
+pub fn SpaceSnapshot.visible_space_ids(snapshot: SpaceSnapshot) -> Set<SpaceId> {
+    let ids = Set.new<SpaceId>()
+    for display in snapshot.displays {
+        if display.current_space_id is .Some(id) { let _ = ids.insert(id) }
+    }
+    ids
+}
+
+/// True when the active Space and every display's current Space appear in the copied Space lists.
+pub fn SpaceSnapshot.is_complete(snapshot: SpaceSnapshot) -> bool {
+    let .Some(active) = snapshot.active_space_id else { return false }
+    if snapshot.display_id_containing(active).is_none() { return false }
+    for display in snapshot.displays {
+        let .Some(current) = display.current_space_id else { return false }
+        let found = false
+        for space in display.spaces {
+            if space.id == current { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Returns the first managed display in WindowServer order containing `space_id`.
+pub fn SpaceSnapshot.display_id_containing(snapshot: SpaceSnapshot, space_id: SpaceId) -> Option<DisplayId> {
+    for display in snapshot.displays {
+        for space in display.spaces {
+            if space.id == space_id { return .Some(display.id.clone()) }
+        }
+    }
+    .None
+}

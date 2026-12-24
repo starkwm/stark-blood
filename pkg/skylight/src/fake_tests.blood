@@ -1,0 +1,105 @@
+/// Tests of the fake WindowServer layer, written the way consumers use it.
+namespace skylight.fake
+
+priv fn sid(value: u64) -> skylight.types.SpaceId { skylight.types.SpaceId { value } }
+priv fn did(value: str) -> skylight.types.DisplayId { skylight.types.DisplayId { value: value.clone() } }
+
+test "fake serves configured displays, active space, types, and window memberships" {
+    provide { Spaces } {
+        Control.set_displays([
+            skylight.types.DisplaySpaces {
+                id: did("A")
+                spaces: [
+                    skylight.types.Space { id: sid(1), kind: .Desktop },
+                    skylight.types.Space { id: sid(2), kind: .Fullscreen },
+                ]
+                current_space_id: .Some(sid(2))
+            },
+            skylight.types.DisplaySpaces {
+                id: did("Main")
+                spaces: [skylight.types.Space { id: sid(3), kind: .Desktop }]
+                current_space_id: .Some(sid(3))
+            },
+        ])
+        Control.set_active_space(.Some(sid(3)))
+        Control.set_window_spaces(42, [sid(3), sid(3), sid(1)])
+
+        let snap = skylight.spaces.Spaces.snapshot()?
+        assert snap.is_complete()
+        assert snap.all_space_ids() == [sid(1), sid(2), sid(3)]
+        assert snap.display_id_containing(sid(2)) == .Some(did("A"))
+
+        assert skylight.spaces.Spaces.active_space()? == .Some(sid(3))
+        assert skylight.spaces.Spaces.current_space(did("A"))? == .Some(sid(2))
+        assert skylight.spaces.Spaces.current_space(did("missing"))? == .None
+        assert skylight.spaces.Spaces.space_type(sid(2))? == .Fullscreen
+        assert skylight.spaces.Spaces.space_ids(42)? == [sid(3), sid(1)]
+        assert skylight.spaces.Spaces.space_ids(99)?.is_empty()
+    }
+}
+
+test "fake supports current_space and space_type overrides" {
+    provide { Spaces } {
+        Control.set_displays([
+            skylight.types.DisplaySpaces {
+                id: did("Main")
+                spaces: [skylight.types.Space { id: sid(1), kind: .Desktop }]
+                current_space_id: .Some(sid(1))
+            },
+        ])
+        Control.set_current_space(did("Main"), .None)
+        Control.set_space_type(sid(9), .Unknown(19))
+
+        assert skylight.spaces.Spaces.current_space(did("Main"))? == .None
+        assert skylight.spaces.Spaces.space_type(sid(9))? == .Unknown(19)
+
+        let missing = try {
+            let _ = skylight.spaces.Spaces.space_type(sid(404))?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert missing == .Some(.QueryFailed("SLSSpaceGetType"))
+    }
+}
+
+test "fake injects errors after argument validation" {
+    provide { Spaces } {
+        Control.set_error(.Some(.ConnectionUnavailable))
+
+        let bad_display = try {
+            let _ = skylight.spaces.Spaces.current_space(did(""))?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_display == .Some(.InvalidArgument("display"))
+
+        let bad_space = try {
+            let _ = skylight.spaces.Spaces.space_type(sid(0))?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_space == .Some(.InvalidArgument("space"))
+
+        let bad_window = try {
+            let _ = skylight.spaces.Spaces.space_ids(0)?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_window == .Some(.InvalidArgument("window_id"))
+
+        let conn_err = try {
+            let _ = skylight.spaces.Spaces.snapshot()?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert conn_err == .Some(.ConnectionUnavailable)
+
+        Control.set_error(.None)
+        assert skylight.spaces.Spaces.snapshot()?.displays.is_empty()
+    }
+}

@@ -1,0 +1,162 @@
+/// Pure-Blood tests for the strict WindowServer response parser.
+namespace skylight.parser
+
+fn dict(move pairs: Vec<(str, RawValue)>) -> RawValue {
+    let m = Map.new<str, RawValue>()
+    for pair in pairs {
+        m.insert(pair.0.clone(), pair.1.clone())
+    }
+    .Dict(move m)
+}
+
+fn display_entry(name: str, ids: [u64], current: u64) -> RawValue {
+    let spaces: Vec<RawValue> = []
+    for id in ids {
+        let kind: i64 = if id == 2 { 4 } else { 0 }
+        spaces.push(dict([("ManagedSpaceID", .UInt(id)), ("type", .Int(kind))]))
+    }
+    dict([
+        ("Display Identifier", .String(name.clone()))
+        ("Spaces", .Array(move spaces))
+        ("Current Space", dict([("ManagedSpaceID", .UInt(current))]))
+    ])
+}
+
+fn expect_malformed_displays(values: [RawValue]) -> bool {
+    let err = try {
+        let _ = displays(values)?
+        Option<skylight.error.Error>.None
+    } catch {
+        e => .Some(e)
+    }
+    err is .Some(.MalformedResponse(_))
+}
+
+test "displays: rejects malformed and duplicate entries" {
+    let bad: Vec<Vec<RawValue>> = [
+        [.String("wrong")],
+        [dict([("Spaces", .Array([]))])],
+        [dict([("Display Identifier", .String("")), ("Spaces", .Array([]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([.String("wrong")]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("type", .Int(0))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .UInt(1))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .Bool(true)), ("type", .Int(0))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("id64", .UInt(1)), ("type", .Bool(true))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("id64", .UInt(1)), ("type", .Int(-1))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([])), ("Current Space", .Null)])],
+        [display_entry("Main", [1, 1], 1)],
+        [display_entry("Main", [1], 1), display_entry("Main", [2], 2)],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("id64", .UInt(1)), ("ManagedSpaceID", .UInt(2)), ("type", .Int(0))])]))])],
+        // Non-positive space IDs, non-integer numbers, and out-of-range space types.
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .UInt(0)), ("type", .Int(0))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .Int(-5)), ("type", .Int(0))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .Float(1.0)), ("type", .Int(0))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .UInt(1)), ("type", .Float(0.0))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .UInt(1)), ("type", .UInt(std.u64.MAX))])]))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .String("not-an-array"))])],
+        [dict([("Display Identifier", .String("Main")), ("Spaces", .Array([])), ("Current Space", dict([("ManagedSpaceID", .UInt(0))]))])],
+    ]
+
+    for value in bad {
+        assert expect_malformed_displays(value)
+    }
+}
+
+test "displays: accepts matching ID aliases and unknown Space types" {
+    let values: Vec<RawValue> = [
+        dict([
+            ("Display Identifier", .String("Main"))
+            ("Spaces", .Array([
+                dict([("id64", .UInt(std.u64.MAX)), ("type", .Int(19))])
+            ]))
+            ("Current Space", dict([
+                ("id64", .UInt(std.u64.MAX))
+                ("ManagedSpaceID", .UInt(std.u64.MAX))
+            ]))
+        ])
+    ]
+
+    let parsed = displays(values)?
+    assert parsed.len() == 1
+    assert parsed[0].id == skylight.types.DisplayId { value: "Main" }
+    assert parsed[0].spaces.len() == 1
+    assert parsed[0].spaces[0].id == skylight.types.SpaceId { value: std.u64.MAX }
+    assert parsed[0].spaces[0].kind == .Unknown(19)
+    assert parsed[0].current_space_id == .Some(skylight.types.SpaceId { value: std.u64.MAX })
+}
+
+test "displays: allows absent Current Space" {
+    let values: Vec<RawValue> = [
+        dict([
+            ("Display Identifier", .String("Main"))
+            ("Spaces", .Array([
+                dict([("id64", .Int(1)), ("type", .Int(0))])
+            ]))
+        ])
+    ]
+
+    let parsed = displays(values)?
+    assert parsed.len() == 1
+    assert parsed[0].current_space_id == .None
+}
+
+test "displays: reports exact error paths for malformed fields" {
+    let dup_display = try {
+        let _ = displays([display_entry("Main", [1], 1), display_entry("Main", [2], 2)])?
+        Option<skylight.error.Error>.None
+    } catch {
+        e => .Some(e)
+    }
+    assert dup_display == .Some(.MalformedResponse("displays[1].Display Identifier"))
+
+    let bad_current = try {
+        let _ = displays([dict([("Display Identifier", .String("Main")), ("Spaces", .Array([])), ("Current Space", .Null)])])?
+        Option<skylight.error.Error>.None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_current == .Some(.MalformedResponse("displays[0].Current Space"))
+
+    let bad_key = try {
+        let _ = displays([dict([("Display Identifier", .String("Main")), ("Spaces", .Array([dict([("ManagedSpaceID", .Bool(true)), ("type", .Int(0))])]))])])?
+        Option<skylight.error.Error>.None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_key == .Some(.MalformedResponse("displays[0].Spaces[0].ManagedSpaceID"))
+}
+
+test "identifiers: rejects invalid numbers" {
+    let invalid: Vec<RawValue> = [
+        .Bool(true),
+        .Int(-1),
+        .Int(0),
+        .UInt(0),
+        .Float(1.5),
+        .Float(2.0),
+        .String("12"),
+        .Null,
+        .Float(1.0 / 0.0),
+        .Float(0.0 / 0.0),
+    ]
+
+    for value in invalid {
+        let err = try {
+            let _ = identifiers([value.clone()])?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(.MalformedResponse("spaces[0]"))
+    }
+}
+
+test "identifiers: deduplicates while preserving order" {
+    let parsed = identifiers([.UInt(std.u64.MAX), .Int(3), .UInt(3), .Int(1)])?
+    assert parsed == [
+        skylight.types.SpaceId { value: std.u64.MAX },
+        skylight.types.SpaceId { value: 3 },
+        skylight.types.SpaceId { value: 1 },
+    ]
+    assert identifiers([])?.is_empty()
+}

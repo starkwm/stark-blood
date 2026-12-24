@@ -1,0 +1,18 @@
+/// Errors returned by WindowServer Space queries.
+namespace skylight.error
+
+@derive(Eq, Show)
+pub enum Error {
+    /// SkyLight.framework could not be loaded dynamically.
+    FrameworkUnavailable(str)
+    /// A required SkyLight symbol could not be resolved.
+    SymbolUnavailable(str)
+    /// WindowServer did not return a connection ID.
+    ConnectionUnavailable
+    /// A WindowServer query failed or returned an invalid sentinel.
+    QueryFailed(str)
+    /// A WindowServer response had an unexpected shape or value at this path.
+    MalformedResponse(str)
+    /// A caller passed an invalid query argument.
+    InvalidArgument(str)
+}

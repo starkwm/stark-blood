@@ -1,0 +1,217 @@
+/// Tests of Space query client validation, snapshot queries, and raw backend decoding.
+namespace skylight.spaces
+
+priv struct StubState {
+    displays: Vec<skylight.parser.RawValue> = []
+    active: u64 = 0
+    space_type: i32 = 0
+    membership: Vec<skylight.parser.RawValue> = []
+    queried_window: Option<u32> = .None
+    failure: Option<skylight.error.Error> = .None
+}
+
+priv service StubControl {
+    fn set_displays(move displays: Vec<skylight.parser.RawValue>)
+    fn set_active(active: u64)
+    fn set_space_type(kind: i32)
+    fn set_membership(move membership: Vec<skylight.parser.RawValue>)
+    fn last_queried_window() -> Option<u32>
+    fn set_failure(err: Option<skylight.error.Error>)
+}
+
+priv layer StubBackend: skylight.system.Backend, StubControl {
+    let state: std.sync.Shared<std.sync.Mutex<StubState>> = std.sync.Shared.new_mutex<StubState>(StubState {})
+
+    fn display_spaces() -> Vec<skylight.parser.RawValue> fails { skylight.error.Error } {
+        if state.with_mutex({ mut s => s.failure.clone() }) is .Some(err) { fail err }
+        state.with_mutex { mut s => s.displays.clone() }
+    }
+    fn active_space() -> u64 fails { skylight.error.Error } {
+        if state.with_mutex({ mut s => s.failure.clone() }) is .Some(err) { fail err }
+        state.with_mutex { mut s => s.active }
+    }
+    fn current_space(display: str) -> u64 fails { skylight.error.Error } {
+        let _ = display
+        if state.with_mutex({ mut s => s.failure.clone() }) is .Some(err) { fail err }
+        state.with_mutex { mut s => s.active }
+    }
+    fn space_type(space: u64) -> i32 fails { skylight.error.Error } {
+        let _ = space
+        if state.with_mutex({ mut s => s.failure.clone() }) is .Some(err) { fail err }
+        state.with_mutex { mut s => s.space_type }
+    }
+    fn spaces_for_window(window_id: u32) -> Vec<skylight.parser.RawValue> fails { skylight.error.Error } {
+        if state.with_mutex({ mut s => s.failure.clone() }) is .Some(err) { fail err }
+        state.with_mutex { mut s =>
+            s.queried_window = .Some(window_id)
+            s.membership.clone()
+        }
+    }
+
+    fn set_displays(move displays: Vec<skylight.parser.RawValue>) {
+        state.with_mutex { mut s => s.displays = move displays }
+    }
+    fn set_active(active: u64) {
+        state.with_mutex { mut s => s.active = active }
+    }
+    fn set_space_type(kind: i32) {
+        state.with_mutex { mut s => s.space_type = kind }
+    }
+    fn set_membership(move membership: Vec<skylight.parser.RawValue>) {
+        state.with_mutex { mut s => s.membership = move membership }
+    }
+    fn last_queried_window() -> Option<u32> {
+        state.with_mutex { mut s => s.queried_window }
+    }
+    fn set_failure(err: Option<skylight.error.Error>) {
+        state.with_mutex { mut s => s.failure = err.clone() }
+    }
+}
+
+priv fn raw_dict(move pairs: Vec<(str, skylight.parser.RawValue)>) -> skylight.parser.RawValue {
+    let m = Map.new<str, skylight.parser.RawValue>()
+    for pair in pairs {
+        m.insert(pair.0.clone(), pair.1.clone())
+    }
+    .Dict(move m)
+}
+
+priv fn raw_display(name: str, ids: [u64], current: u64) -> skylight.parser.RawValue {
+    let spaces: Vec<skylight.parser.RawValue> = []
+    for id in ids {
+        let kind: i64 = if id == 2 { 4 } else { 0 }
+        spaces.push(raw_dict([("ManagedSpaceID", .UInt(id)), ("type", .Int(kind))]))
+    }
+    raw_dict([
+        ("Display Identifier", .String(name.clone()))
+        ("Spaces", .Array(move spaces))
+        ("Current Space", raw_dict([("ManagedSpaceID", .UInt(current))]))
+    ])
+}
+
+priv fn sid(value: u64) -> skylight.types.SpaceId { skylight.types.SpaceId { value } }
+priv fn did(value: str) -> skylight.types.DisplayId { skylight.types.DisplayId { value: value.clone() } }
+
+test "snapshot: collects display and active Space data" {
+    provide { StubBackend, Spaces.Live } {
+        StubControl.set_displays([
+            raw_display("A", [1, 2], 2),
+            raw_display("Main", [3], 3),
+        ])
+        StubControl.set_active(3)
+
+        let snap = Spaces.snapshot()?
+        assert snap.all_space_ids() == [sid(1), sid(2), sid(3)]
+        let expected_visible = Set.new<skylight.types.SpaceId>()
+        let _ = expected_visible.insert(sid(2))
+        let _ = expected_visible.insert(sid(3))
+        assert snap.visible_space_ids() == expected_visible
+        assert snap.active_space_id == .Some(sid(3))
+        assert snap.displays[0].spaces[1].kind == .Fullscreen
+        assert snap.display_id_containing(sid(2)) == .Some(did("A"))
+        assert snap.is_complete()
+    }
+}
+
+test "snapshot: reports incomplete Space data" {
+    provide { StubBackend, Spaces.Live } {
+        assert !Spaces.snapshot()?.is_complete()
+
+        StubControl.set_active(1)
+        assert !Spaces.snapshot()?.is_complete()
+
+        StubControl.set_displays([raw_display("Main", [1], 2)])
+        assert !Spaces.snapshot()?.is_complete()
+
+        StubControl.set_displays([raw_display("Main", [2], 2)])
+        assert !Spaces.snapshot()?.is_complete()
+
+        StubControl.set_displays([
+            raw_dict([
+                ("Display Identifier", .String("Main"))
+                ("Spaces", .Array([raw_dict([("id64", .UInt(1)), ("type", .Int(0))])]))
+            ])
+        ])
+        let snap = Spaces.snapshot()?
+        assert snap.displays[0].current_space_id == .None
+        assert !snap.is_complete()
+    }
+}
+
+test "active_space: returns None when WindowServer reports zero" {
+    provide { StubBackend, Spaces.Live } {
+        assert Spaces.active_space()? == .None
+    }
+}
+
+test "current_space: returns None when WindowServer reports zero" {
+    provide { StubBackend, Spaces.Live } {
+        assert Spaces.current_space(did("missing"))? == .None
+    }
+}
+
+test "current_space: rejects an empty display ID before backend failure" {
+    provide { StubBackend, Spaces.Live } {
+        StubControl.set_failure(.Some(.ConnectionUnavailable))
+        let err = try {
+            let _ = Spaces.current_space(did(""))?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(.InvalidArgument("display"))
+    }
+}
+
+test "space_type: preserves unknown types and rejects query failures" {
+    provide { StubBackend, Spaces.Live } {
+        StubControl.set_space_type(19)
+        assert Spaces.space_type(sid(1))? == .Unknown(19)
+
+        StubControl.set_space_type(-1)
+        let err = try {
+            let _ = Spaces.space_type(sid(1))?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(.QueryFailed("SLSSpaceGetType"))
+    }
+}
+
+test "space_type: rejects a zero Space ID before backend failure" {
+    provide { StubBackend, Spaces.Live } {
+        StubControl.set_failure(.Some(.ConnectionUnavailable))
+        let err = try {
+            let _ = Spaces.space_type(sid(0))?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(.InvalidArgument("space"))
+    }
+}
+
+test "space_ids: deduplicates memberships and handles empty results" {
+    provide { StubBackend, Spaces.Live } {
+        StubControl.set_membership([.UInt(std.u64.MAX), .Int(3), .Int(3), .Int(1)])
+        assert Spaces.space_ids(42)? == [sid(std.u64.MAX), sid(3), sid(1)]
+        assert StubControl.last_queried_window() == .Some(42)
+
+        StubControl.set_membership([])
+        assert Spaces.space_ids(42)?.is_empty()
+    }
+}
+
+test "space_ids: rejects a zero window ID before backend failure" {
+    provide { StubBackend, Spaces.Live } {
+        StubControl.set_failure(.Some(.ConnectionUnavailable))
+        let err = try {
+            let _ = Spaces.space_ids(0)?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(.InvalidArgument("window_id"))
+    }
+}
