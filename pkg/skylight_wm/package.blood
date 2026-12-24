@@ -1,6 +1,6 @@
 Package {
     name: "skylight_wm"
-    version: "0.1.0"
+    version: "0.4.0"
     src: "src"
     deps: [
         Dep { name: "skylight", allow_ffi: true },
