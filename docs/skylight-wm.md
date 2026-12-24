@@ -72,4 +72,6 @@ schedule delivery. Inspect `record(id)`, `subscriptions()`, `commits()` and
 `released()`. Use `set_error(.Some(.Transaction))` to fail commits without
 applying any changes, `set_error(.None)` to recover and `fail_context(true)`
 to exercise drawing allocation failure. Fake contexts use scaled bitmaps.
-Configure separate Space queries through `skylight.fake.Spaces` when needed.
+`WindowServer` includes `skylight.fake.Spaces`, and both share window memberships:
+`Spaces.space_ids(id)` reflects `set_window` and `add_spaces`, and
+`skylight.fake.Control.set_window_spaces` changes what `Windows.windows` returns.

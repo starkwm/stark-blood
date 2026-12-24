@@ -61,6 +61,7 @@ Arguments are validated before contacting WindowServer: an empty `DisplayId`, a 
 | `set_current_space(display, space)` | Overrides `current_space(display)` independently of `displays`. |
 | `set_space_type(space, kind)` | Overrides `space_type(space)`. |
 | `set_window_spaces(window_id, spaces)` | Sets the Space memberships for `window_id` (deduplicated in order). |
+| `window_spaces(window_id)` | Returns the memberships for `window_id`, even while an error is injected. |
 | `set_error(err)` | Fails subsequent queries with `err` after argument validation. |
 
 Unconfigured Space IDs fail `space_type` with `QueryFailed("SLSSpaceGetType")`. Live desktop integration tests are gated behind `STARK_SKYLIGHT_LIVE=1` so `make test` stays green on headless CI runners.
