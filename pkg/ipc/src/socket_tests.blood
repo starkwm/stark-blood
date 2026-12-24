@@ -304,8 +304,8 @@ test "server disconnects oversized requests immediately (before idle timeout) an
             assert server.connection_count() == 1
             assert server.next_deadline_ns() is .Some(_)
 
-            std.sys.Clock.sleep(std.time.millis(200))
-            let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+            // Nothing else is ready, so this wakes on the idle deadline.
+            let _ = server.step<ipc.message.ControlRequest, ipc.message.ControlResponse>(.Some(1_000_000_000), err_response) { _ =>
                 Reply { response: ipc.message.ControlResponse.success() }
             }?
             assert server.connection_count() == 0
@@ -350,10 +350,11 @@ test "streaming subscriptions outlive request deadline, fan out broadcasts, and 
             assert c2.receive_response()?.value == .Some(.Str { value: "ready" })
 
             // Wait past the 150ms initial request deadline — subscribers stay alive.
-            std.sys.Clock.sleep(std.time.millis(200))
-            let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+            let waited_from = std.sys.Clock.now()
+            let _ = server.step<ipc.message.ControlRequest, ipc.message.ControlResponse>(.Some(200_000_000), err_response) { _ =>
                 Reply { response: ipc.message.ControlResponse.success() }
             }?
+            assert std.sys.Clock.now() - waited_from >= 150_000_000
             assert server.subscriber_count() == 2
 
             server.publish<ipc.message.ControlResponse>(ipc.message.ControlResponse.with_value(std.json.Value.from_u64(1)))
@@ -607,8 +608,7 @@ test "stalled subscriber does not block other requests and disconnects after wri
         assert s2.completed.is_empty()
 
         // After write_timeout_ns elapses, stalled subscriber is dropped and Notify(77) fires once.
-        std.sys.Clock.sleep(std.time.millis(250))
-        let s3 = server.drain<i64, str>(err_string) { _ => Reply { response: "ok" } }?
+        let s3 = server.step<i64, str>(.Some(1_000_000_000), err_string) { _ => Reply { response: "ok" } }?
         assert s3.completed == [77]
         assert server.subscriber_count() == 0
 
@@ -853,36 +853,37 @@ test "ControlSocket poll_fd wakes a readability-only outer loop for split reques
         assert std.sys.Poll.wait(mut outer, mut outer_events, .Some(0))? == 0
 
         let payload = repeat_byte_str("z", 800_000)
+        let req = r#"{"command":"big_stop","arguments":[]}"#
         let ch = std.sync.Channel.new<ipc.client.Client>(1)
         defer close_client_channel(move ch)
+        // Closed once the server's 800 KiB reply has blocked on WouldBlock, or its loop has ended.
+        let reply_blocked = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move reply_blocked)
         {
             let c = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 5_000 })?
+            // The outer loop wakes for the first half of the request and consumes it before the rest is sent.
+            let sent = try c.send_raw(req[0..5])
             push_client(ch, move c)
+            assert sent.is_ok()
         }
+        assert std.sys.Poll.wait(mut outer, mut outer_events, .Some(3_000_000_000))? == 1
+        assert ipc.service.ControlSocket.poll(sock, .Some(0))?.is_empty()
+        assert std.sys.Poll.wait(mut outer, mut outer_events, .Some(0))? == 0
 
         scope {
             let client_task = fork {
                 let got_c = try ch.recv()
                 match move got_c {
                     .Ok(c) => {
-                        let req = r#"{"command":"big_stop","arguments":[]}"#
-                        // Send split across a 40ms pause so the outer readability loop must wake on client bytes via poll_fd.
-                        let p1 = try c.send_raw(req[0..5])
-                        let resp = if p1.is_err() {
-                            Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "p1" })
+                        let rest = std.bytes.Bytes.new()
+                        rest.push_str(req[5..req.len()])
+                        rest.push_byte('\n')
+                        let sent = try c.send_raw(rest.view_of())
+                        let resp = if sent.is_err() {
+                            Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "rest" })
                         } else {
-                            std.sys.Clock.sleep(std.time.millis(40))
-                            let rest = std.bytes.Bytes.new()
-                            rest.push_str(req[5..req.len()])
-                            rest.push_byte('\n')
-                            let p2 = try c.send_raw(rest.view_of())
-                            if p2.is_err() {
-                                Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "p2" })
-                            } else {
-                                // Sleep briefly so server's 800 KiB reply blocks on WouldBlock before client drains it.
-                                std.sys.Clock.sleep(std.time.millis(40))
-                                try c.receive_response()
-                            }
+                            let _ = try reply_blocked.recv()
+                            try c.receive_response()
                         }
                         ipc.client.Client.close(move c)
                         resp
@@ -922,7 +923,9 @@ test "ControlSocket poll_fd wakes a readability-only outer loop for split reques
                         _ => {}
                     }
                 }
+                if ipc.service.ControlSocket.has_pending_writes(sock) { reply_blocked.close() }
             }
+            reply_blocked.close()
 
             let resp = std.tasks.Task.join_ok(move client_task)
             assert loop_ok
