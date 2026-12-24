@@ -17,10 +17,11 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 
 | Package | Contents |
 | --- | --- |
-| [`macos`](docs/index.md) | Global hotkeys, key names, application changes, display geometry, CoreGraphics window lists, Accessibility window control, and timers/descriptors on one loop, with a fake Mac for tests |
+| [`macos`](docs/index.md) | Global hotkeys, key names, workspace lifecycle, CoreGraphics drawing, display geometry, CoreGraphics window lists, Accessibility window control, and timers/descriptors on one loop, with a fake Mac for tests |
 | [`configuration`](docs/configuration.md) | Byte-offset-preserving JSONC normalization and `kqueue` file watching, with a fake watcher for tests |
 | [`ipc`](docs/ipc.md) | Unix-domain control socket client, poll-driven server, Swift `StarkIPC`-compatible JSON messages, and an in-memory fake bus |
 | [`skylight`](docs/skylight.md) | Read-only macOS WindowServer Space queries via runtime-loaded `SkyLight.framework`, with a fake layer for tests |
+| [`skylight_wm`](docs/skylight-wm.md) | Window queries, event streams, border surfaces, atomic transactions and a fake server |
 
 ## Installation
 
@@ -55,6 +56,15 @@ Add `skylight` for read-only Space queries (no callbacks required):
 ```sh
 blood pkg add github:starkwm/stark-blood --name=skylight --path=pkg/skylight \
   --allow-ffi
+blood pkg lock
+```
+
+For window management, add `macos`, `skylight` and `skylight_wm` at the same revision.
+Use the macOS callback flags above and replace the older macOS tag with that revision.
+The new packages need no additional callbacks.
+
+```sh
+blood pkg add github:starkwm/stark-blood --name=skylight_wm --path=pkg/skylight_wm --allow-ffi
 blood pkg lock
 ```
 
@@ -117,6 +127,9 @@ Browse the [documentation index](docs/index.md):
 - [Hotkeys](docs/hotkeys.md): bindings, permission, and limits.
 - [Key names](docs/keyboard.md): naming keys and following the keyboard layout.
 - [Applications](docs/apps.md): running applications, activation, and changes.
+- [Workspace lifecycle](docs/lifecycle.md) covers application visibility, Spaces, sleep, sessions and display changes.
+- [CoreGraphics drawing](docs/graphics.md) covers window contexts and offscreen pixel tests.
+- [SkyLight window management](docs/skylight-wm.md) covers window queries, notifications, transactions and border surfaces.
 - [Displays](docs/displays.md): active screen geometry and backing scale factors.
 - [Windows](docs/windows.md): CoreGraphics window-list queries in z-order.
 - [Accessibility](docs/accessibility.md): inspecting, moving, and raising application windows.
@@ -134,7 +147,7 @@ make test
 make external
 ```
 
-The tests do not create an event tap or need Accessibility permission. `make external` builds the `listen` example in a separate project from the last commit, because some compiler rules only apply to external packages.
+The tests do not create an event tap or need Accessibility permission. `make external` checks separate consumers of all five packages from the last commit, because some compiler rules only apply to external packages.
 
 To try the live layers, run `make example`, then either program:
 

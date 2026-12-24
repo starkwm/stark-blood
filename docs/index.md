@@ -6,6 +6,9 @@
 - [Hotkeys](hotkeys.md): bindings, permission, and limits.
 - [Key names](keyboard.md): naming keys and following the keyboard layout.
 - [Applications](apps.md): running applications, activation, and changes.
+- [Workspace lifecycle](lifecycle.md) covers application visibility, Spaces, sleep, sessions and display changes.
+- [CoreGraphics drawing](graphics.md) covers window contexts and offscreen pixel tests.
+- [SkyLight window management](skylight-wm.md) covers window queries, notifications, transactions and border surfaces.
 - [Displays](displays.md): active screen geometry and backing scale factors.
 - [Windows](windows.md): CoreGraphics window-list queries in z-order.
 - [Accessibility](accessibility.md): inspecting, moving, and raising application windows.
@@ -16,7 +19,7 @@
 
 ## Layers
 
-Provide `macos.Live` in `main` for every live macOS layer, or `macos.fake.Mac` in a test. Functions that need `MainLoop`, `HotKeys`, `Apps`, `Keyboard`, `Displays`, `Windows` or `Accessibility` work with either.
+Provide `macos.Live` in `main` for every live macOS layer, or `macos.fake.Mac` in a test. Functions that need `MainLoop`, `HotKeys`, `Apps`, `Keyboard`, `Displays`, `Lifecycle`, `Windows` or `Accessibility` work with either.
 
 Provide `configuration.Live` in `main` beside `std.sys.Host` for the live file watcher, or `configuration.fake.Watcher` in a test. `configuration.jsonc` needs no layer.
 
@@ -25,6 +28,8 @@ Provide `ipc.Live` in `main` beside `std.sys.Host` for the live control socket l
 Provide `skylight.Live` in `main` for live WindowServer Space queries, or `skylight.fake.Spaces` in a test. Functions that need `skylight.spaces.Spaces` work with either.
 
 `macos.system`, `configuration.system`, `ipc.posix`, and `skylight.system` are there for the live layers to use. Do not call them directly.
+
+Provide `skylight_wm.Live` for window management or `skylight_wm.fake.Fake` for in-memory tests. Both use the geometry and drawing types in `macos` and Space IDs in `skylight`.
 
 ## Memory safety
 
