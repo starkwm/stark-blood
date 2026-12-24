@@ -27,7 +27,7 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 Add `macos`, allowing its C calls and the four callbacks macOS makes:
 
 ```sh
-blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.4.0 \
+blood pkg add github:starkwm/stark-blood --name=macos --path=pkg/macos --tag=v0.5.0 \
   --allow-ffi --allow-callback stark_macos_app_changed \
   --allow-callback stark_macos_layout_changed \
   --allow-callback stark_macos_ready --allow-callback stark_macos_tap
@@ -37,7 +37,7 @@ blood pkg lock
 Add `configuration`, allowing filesystem inspection and its POSIX `kqueue` calls (no callbacks or Apple frameworks):
 
 ```sh
-blood pkg add github:starkwm/stark-blood --name=configuration --path=pkg/configuration --tag=v0.4.0 \
+blood pkg add github:starkwm/stark-blood --name=configuration --path=pkg/configuration --tag=v0.5.0 \
   --caps=Fs --allow-ffi
 blood pkg lock
 ```
@@ -45,7 +45,7 @@ blood pkg lock
 Add `ipc` (no callbacks or Apple frameworks required):
 
 ```sh
-blood pkg add github:starkwm/stark-blood --name=ipc --path=pkg/ipc --tag=v0.4.0 \
+blood pkg add github:starkwm/stark-blood --name=ipc --path=pkg/ipc --tag=v0.5.0 \
   --caps=Clock,Fs,Net --allow-ffi
 blood pkg lock
 ```
@@ -54,7 +54,7 @@ Add `skylight` for Space queries and window management (no additional callbacks 
 It depends on `macos`, so add that at the same tag with the command above:
 
 ```sh
-blood pkg add github:starkwm/stark-blood --name=skylight --path=pkg/skylight --tag=v0.4.0 \
+blood pkg add github:starkwm/stark-blood --name=skylight --path=pkg/skylight --tag=v0.5.0 \
   --allow-ffi
 blood pkg lock
 ```
