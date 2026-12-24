@@ -1,0 +1,1168 @@
+/// Non-blocking, poll-driven Unix-domain socket server for single-threaded event loops.
+namespace ipc.server
+
+pub const LISTEN_BACKLOG: i32 = 16
+pub const MAX_CONNECTIONS: u64 = 32
+pub const MAX_REQUEST_BYTES: u64 = 131_072
+pub const MAX_QUEUED_WRITES: u64 = 256
+pub const MAX_PENDING_WRITE_BYTES: u64 = 1_048_576
+pub const DEFAULT_CONNECTION_TIMEOUT_NS: u64 = 5_000_000_000
+pub const DEFAULT_WRITE_TIMEOUT_NS: u64 = 5_000_000_000
+
+priv const READ_CHUNK_BYTES: u64 = 4_096
+priv const LISTENER_TOKEN: u64 = 1
+priv const MAX_DRAIN_ROUNDS: u64 = 64
+
+/// Configuration for a control socket server.
+pub struct Config {
+    pub path: str
+    pub service_name: str = "server"
+    /// How long an accepted connection may stay open without subscribing. Must be positive.
+    pub connection_timeout_ns: u64 = DEFAULT_CONNECTION_TIMEOUT_NS
+    /// How long a connection with queued writes may stall without draining. Must be positive.
+    pub write_timeout_ns: u64 = DEFAULT_WRITE_TIMEOUT_NS
+}
+
+/// Action taken once a reply finishes flushing to the socket (or if the client disconnects first).
+@derive(Copy, Eq, Show)
+pub enum AfterFlush {
+    /// Normal completion: close non-subscribed connections once the reply has been written.
+    None
+    /// Stop the server once this reply finishes flushing (or its connection drops).
+    Stop
+    /// Record `id` in `StepResult.completed` / `ServerEvent.Flushed(id)` once flushed or dropped.
+    Notify(u64)
+}
+
+/// A response, whether to keep its connection open as a subscriber, and what to do after flushing.
+@derive(Copy)
+pub struct Reply<R> {
+    pub response: R
+    pub keep_open: bool = false
+    pub after_flush: AfterFlush = .None
+}
+
+/// Identifies a pending client request when driving the server in pull mode (`poll_events` / `reply_event`).
+@derive(Copy, Eq, Show)
+pub struct RequestId {
+    pub raw: u64
+}
+
+/// Events produced by `Server.poll_events` for pull-based integration with an outer event loop.
+@derive(Eq)
+pub enum Event {
+    /// A client sent a decoded control request; answer it with `Server.reply_event`.
+    Request { id: RequestId, request: ipc.message.ControlRequest }
+    /// A client sent invalid JSON; answer it with an error response via `Server.reply_event`.
+    InvalidRequest { id: RequestId, error: str }
+    /// A subscribed client disconnected.
+    SubscriberClosed { id: RequestId }
+    /// A reply with `AfterFlush.Notify(tag)` finished flushing (or its connection closed).
+    Flushed(u64)
+    /// A reply with `AfterFlush.Stop` finished flushing (or its connection closed) and the server stopped.
+    Stopped
+}
+
+/// Summary returned by `Server.step` and `Server.drain`.
+@derive(Eq, Show)
+pub struct StepResult {
+    pub handled: u64 = 0
+    pub completed: Vec<u64> = []
+    pub closed_subscribers: Vec<u64> = []
+    pub stopped: bool = false
+}
+
+priv struct QueuedWrite {
+    data: std.bytes.Bytes
+    offset: u64
+    after_flush: AfterFlush
+}
+
+priv linear struct Connection {
+    id: u64
+    fd: std.os.Fd
+    raw_fd: i32
+    read_buf: std.bytes.Bytes
+    subscribed: bool
+    handling: bool
+    writes: Vec<QueuedWrite>
+    writable_armed: bool
+    idle_deadline_ns: Option<u64>
+    write_deadline_ns: Option<u64>
+}
+
+/// A single-threaded, non-blocking Unix-domain control socket server backed by `std.sys.Poller`.
+/// It must be closed with `Server.close(move server)`.
+pub linear struct Server {
+    priv config: Config
+    priv running: bool
+    priv listener: Option<std.os.Fd>
+    priv listener_raw: Option<i32>
+    priv lock_fd: Option<std.os.Fd>
+    priv poller: Option<std.sys.Poller>
+    priv wake_kq: Option<i32>
+    priv socket_id: Option<std.sys.FileId>
+    priv owner_uid: u32
+    priv next_token: u64
+    priv connections: Vec<Connection>
+    priv events: Vec<std.sys.PollEvent>
+    priv completed: Vec<u64>
+    priv closed_subscribers: Vec<u64>
+    priv stop_requested: bool
+    priv stopped_pending: bool
+}
+
+/// Creates a stopped server after validating `config`. Call `Server.start` to bind and listen.
+pub fn Server.new(config: Config) -> Server fails { ipc.Error } {
+    validate_config(config)?
+    Server {
+        config: Config {
+            path: config.path.clone()
+            service_name: config.service_name.clone()
+            connection_timeout_ns: config.connection_timeout_ns
+            write_timeout_ns: config.write_timeout_ns
+        }
+        running: false
+        listener: .None
+        listener_raw: .None
+        lock_fd: .None
+        poller: .None
+        wake_kq: .None
+        socket_id: .None
+        owner_uid: 0
+        next_token: 2
+        connections: Vec.new_linear<Connection>()
+        events: []
+        completed: []
+        closed_subscribers: []
+        stop_requested: false
+        stopped_pending: false
+    }
+}
+
+/// Creates and immediately starts a server. On failure, no lock or socket is left behind.
+pub fn Server.open(config: Config) -> Server needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, ipc.posix.Posix } fails { ipc.Error } {
+    let s = Server.new(config)?
+    let res = try s.start()
+    if res is .Err(e) {
+        Server.close(move s)
+        fail e
+    }
+    s
+}
+
+/// Starts listening on the configured socket path. Calling `start` on a running server is a no-op.
+pub fn Server.start(mut s: Server) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, ipc.posix.Posix } fails { ipc.Error } {
+    if s.running { return }
+    validate_config(s.config)?
+    s.stop_requested = false
+    s.stopped_pending = false
+
+    let parent_res = try std.path.parent(s.config.path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                std.sys.IoError { kind, .. } => fail ipc.Error.BindFailed {
+                    path: s.config.path.clone()
+                    message: ipc.io_kind_message(kind)
+                }
+            }
+        }
+    }
+
+    let lock_path = "${s.config.path}.lock"
+    let lock_fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, ipc.posix.MODE_OWNER_RW)?
+    } catch {
+        std.sys.IoError { .. } => fail ipc.Error.AlreadyRunning { service_name: s.config.service_name.clone() }
+    }
+    let lock_err: Option<ipc.Error> = try {
+        std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some(ipc.Error.AlreadyRunning { service_name: s.config.service_name.clone() })
+    }
+    if lock_err is .Some(err) {
+        std.sys.Fs.close_quiet(move lock_fd)
+        fail err
+    }
+    replace_lock_fd(mut s, .Some(move lock_fd))
+
+    let uid = ipc.posix.current_uid()
+    s.owner_uid = uid
+
+    let existing = try { ipc.posix.lstat_path(s.config.path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            cleanup_start(mut s)
+            fail ipc.Error.BindFailed { path: s.config.path.clone(), message: ipc.io_kind_message(kind) }
+        }
+    }
+    if existing is .Some(info) {
+        if info.uid != uid || !info.is_socket() {
+            cleanup_start(mut s)
+            fail ipc.Error.UnsafePath { path: s.config.path.clone() }
+        }
+        let rm_err: Option<ipc.Error> = try {
+            std.sys.Fs.remove(s.config.path)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(ipc.Error.BindFailed {
+                path: s.config.path.clone()
+                message: ipc.io_kind_message(kind)
+            })
+        }
+        if rm_err is .Some(err) {
+            cleanup_start(mut s)
+            fail err
+        }
+    }
+
+    let listener = try { std.sys.Unix.listen(s.config.path, LISTEN_BACKLOG)? } catch {
+        std.sys.IoError { kind, .. } => {
+            // `Unix.listen` binds before calling listen(2); remove a socket it left behind if listen failed.
+            if (try ipc.posix.lstat_path(s.config.path)) is .Ok(.Some(leftover)) {
+                if leftover.uid == uid && leftover.is_socket() {
+                    let removed = try { std.sys.Fs.remove(s.config.path)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = removed
+                }
+            }
+            cleanup_start(mut s)
+            fail ipc.Error.BindFailed { path: s.config.path.clone(), message: ipc.io_kind_message(kind) }
+        }
+    }
+    let listener_raw = listener.borrow().raw_fd()
+
+    let bound_stat = try { std.sys.Fs.stat(s.config.path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            cleanup_start(mut s)
+            fail ipc.Error.BindFailed { path: s.config.path.clone(), message: ipc.io_kind_message(kind) }
+        }
+    }
+    let is_sock = (bound_stat.mode & ipc.posix.S_IFMT) == ipc.posix.S_IFSOCK
+    let file_id = bound_stat.file_id()
+    if !is_sock || file_id is .None {
+        std.sys.Net.close_quiet(move listener)
+        cleanup_start(mut s)
+        fail ipc.Error.BindFailed { path: s.config.path.clone(), message: "Cannot bind control socket." }
+    }
+    s.socket_id = file_id
+
+    let setup_err: Option<ipc.Error> = try {
+        ipc.posix.chmod_path(s.config.path, ipc.posix.MODE_OWNER_RW)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(ipc.Error.BindFailed {
+            path: s.config.path.clone()
+            message: ipc.io_kind_message(kind)
+        })
+    }
+    if setup_err is .Some(err) {
+        std.sys.Net.close_quiet(move listener)
+        cleanup_start(mut s)
+        fail err
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            cleanup_start(mut s)
+            fail ipc.Error.Io { message: ipc.io_kind_message(kind) }
+        }
+    }
+    let reg_err: Option<ipc.Error> = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(ipc.Error.Io { message: ipc.io_kind_message(kind) })
+    }
+    if reg_err is .Some(err) {
+        close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        cleanup_start(mut s)
+        fail err
+    }
+
+    if s.wake_kq is .None {
+        let .Some(kq) = ipc.posix.open_kqueue() else {
+            close_poller_quiet(mut poller)
+            std.sys.Net.close_quiet(move listener)
+            cleanup_start(mut s)
+            fail ipc.Error.Io { message: "Cannot create kqueue descriptor." }
+        }
+        s.wake_kq = .Some(kq)
+    }
+    if s.wake_kq is .Some(kq) {
+        ipc.posix.kqueue_add_read(kq, listener_raw)
+    }
+
+    s.listener_raw = .Some(listener_raw)
+    replace_listener(mut s, .Some(move listener))
+    s.poller = .Some(move poller)
+    s.running = true
+}
+
+/// Stops listening, disconnects all clients (firing queued `AfterFlush` completions),
+/// removes the socket only if its `(dev, ino)` identity still matches, and releases the lock.
+/// Calling `stop` on a stopped server is a no-op.
+pub fn Server.stop(mut s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    s.stop_watching { _ => {} }
+}
+
+/// Like `stop`, invoking `on_unwatch(fd)` strictly before each open client or listener fd is closed.
+pub fn Server.stop_watching(mut s: Server, on_unwatch: (i32) -> ()) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    if !s.running && s.listener is .None && s.lock_fd is .None { return }
+    s.running = false
+    s.stop_requested = false
+
+    while s.connections.try_pop() is .Some(conn) {
+        dispose_connection(mut s, move conn, on_unwatch)
+    }
+
+    if s.listener_raw is .Some(raw) {
+        if s.wake_kq is .Some(kq) {
+            ipc.posix.kqueue_del_read(kq, raw)
+            ipc.posix.drain_kqueue(kq)
+        }
+        on_unwatch(raw)
+        s.listener_raw = .None
+    }
+    if s.poller is .Some(_) {
+        let old = std.mem.replace(mut s.poller, .None)
+        match move old {
+            .Some(poller) => close_poller_quiet(mut poller)
+            .None => {}
+        }
+    }
+    if s.listener is .Some(_) {
+        let old = std.mem.replace(mut s.listener, .None)
+        match move old {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    remove_socket(mut s)
+    if s.lock_fd is .Some(_) {
+        let old = std.mem.replace(mut s.lock_fd, .None)
+        match move old {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
+}
+
+/// Stops the server (if still running) and consumes the linear handle.
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    s.stop()
+    let Server {
+        config, running, listener, listener_raw, lock_fd, poller, wake_kq,
+        socket_id, owner_uid, next_token, connections, events,
+        completed, closed_subscribers, stop_requested, stopped_pending
+    } = move s
+    let _ = config
+    let _ = running
+    let _ = listener_raw
+    let _ = socket_id
+    let _ = owner_uid
+    let _ = next_token
+    let _ = events
+    let _ = completed
+    let _ = closed_subscribers
+    let _ = stop_requested
+    let _ = stopped_pending
+    if wake_kq is .Some(kq) { ipc.posix.close_kqueue(kq) }
+    match move listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+    match move lock_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd)
+        .None => {}
+    }
+    match move poller {
+        .Some(p) => close_poller_quiet(mut p)
+        .None => {}
+    }
+    std.Vec.drain_with(move connections) { move conn =>
+        let Connection { id, fd, raw_fd, read_buf, subscribed, handling, writes, writable_armed, idle_deadline_ns, write_deadline_ns } = move conn
+        let _ = id
+        let _ = raw_fd
+        let _ = read_buf
+        let _ = subscribed
+        let _ = handling
+        let _ = writes
+        let _ = writable_armed
+        let _ = idle_deadline_ns
+        let _ = write_deadline_ns
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+pub fn Server.is_running(s: Server) -> bool { s.running }
+
+pub fn Server.path(s: Server) -> str { s.config.path.clone() }
+
+/// Returns the single pollable `kqueue` descriptor for `macos.loop.MainLoop.watch`.
+/// Becomes readable whenever the listener can accept, any client is readable/closed, or any
+/// client with pending writes becomes writable. Stays valid until `Server.close`.
+pub fn Server.poll_fd(s: Server) -> Option<i32> { s.wake_kq }
+
+/// Returns the listening socket's raw descriptor while running.
+pub fn Server.listener_fd(s: Server) -> Option<i32> { s.listener_raw }
+
+/// Returns the number of active client connections (both one-shot and subscribed).
+pub fn Server.connection_count(s: Server) -> u64 { s.connections.len_linear() }
+
+/// Returns the number of currently subscribed clients.
+pub fn Server.subscriber_count(s: Server) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.connections.len_linear() {
+        if s.connections[i].subscribed { count += 1 }
+    }
+    count
+}
+
+/// Returns true if any connection has queued response bytes waiting for socket writability.
+pub fn Server.has_pending_writes(s: Server) -> bool {
+    for i in 0..s.connections.len_linear() {
+        if !s.connections[i].writes.is_empty() { return true }
+    }
+    false
+}
+
+/// Returns the nanoseconds until the earliest connection idle or write-stall deadline,
+/// or `.None` if no deadlines are active. Returns `.Some(0)` if a deadline is already due.
+pub fn Server.next_deadline_ns(s: Server) -> Option<u64> needs { std.sys.Clock } {
+    if !s.running { return .None }
+    let earliest: Option<u64> = .None
+    for i in 0..s.connections.len_linear() {
+        if !s.connections[i].subscribed {
+            if s.connections[i].idle_deadline_ns is .Some(dl) {
+                earliest = min_opt(earliest, dl)
+            }
+        }
+        if s.connections[i].write_deadline_ns is .Some(dl) {
+            earliest = min_opt(earliest, dl)
+        }
+    }
+    let .Some(dl) = earliest else { return .None }
+    let now = std.sys.Clock.now()
+    if dl <= now { .Some(0) } else { .Some(dl - now) }
+}
+
+/// Returns and clears completion IDs recorded by `AfterFlush.Notify(id)` since the last call.
+pub fn Server.take_completed(mut s: Server) -> Vec<u64> {
+    std.mem.replace(mut s.completed, [])
+}
+
+priv fn take_closed_subscribers(mut s: Server) -> Vec<u64> {
+    std.mem.replace(mut s.closed_subscribers, [])
+}
+
+priv fn has_pending_events(s: Server) -> bool {
+    !s.completed.is_empty() || !s.closed_subscribers.is_empty() || s.stopped_pending
+}
+
+/// Broadcasts `response` to all currently subscribed clients.
+pub fn Server.publish<Resp: std.Json>(mut s: Server, response: Resp) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } {
+    s.publish_watching(response) { _ => {} }
+}
+
+/// Like `publish`, invoking `on_unwatch(fd)` strictly before disconnecting any stalled or full subscriber.
+pub fn Server.publish_watching<Resp: std.Json>(mut s: Server, response: Resp, on_unwatch: (i32) -> ()) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } {
+    if !s.running { return }
+    let line = encode_line<Resp>(response)
+    let targets: Vec<u64> = []
+    for i in 0..s.connections.len_linear() {
+        if s.connections[i].subscribed {
+            targets.push(s.connections[i].id)
+        }
+    }
+    if targets.is_empty() { return }
+    let now = std.sys.Clock.now()
+    for id in targets {
+        if find_connection(s, id) is .Some(idx) {
+            enqueue_encoded(mut s, idx, line.clone(), .None, now, on_unwatch)
+        }
+    }
+    let _ = finish_pending_stop(mut s, on_unwatch)
+}
+
+/// Runs one readiness-poll iteration, waiting at most `timeout_ns` (`.Some(0)` never blocks;
+/// `.None` waits until an event or the next connection/write-stall deadline arrives).
+pub fn Server.step<Req: std.Json, Resp: std.Json>(
+    mut s: Server,
+    timeout_ns: Option<u64>,
+    on_error: (std.json.Bad) -> Resp,
+    on_request: (Req) -> Reply<Resp>
+) -> StepResult needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } fails { ipc.Error } {
+    s.step_watching<Req, Resp>(timeout_ns, { _ => {} }, { _ => {} }, on_error, on_request)?
+}
+
+/// Like `step`, notifying `on_watch(fd)` for newly accepted client fds and `on_unwatch(fd)`
+/// strictly before closing any client or listener fd.
+pub fn Server.step_watching<Req: std.Json, Resp: std.Json>(
+    mut s: Server,
+    timeout_ns: Option<u64>,
+    on_watch: (i32) -> (),
+    on_unwatch: (i32) -> (),
+    on_error: (std.json.Bad) -> Resp,
+    on_request: (Req) -> Reply<Resp>
+) -> StepResult needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } fails { ipc.Error } {
+    if !s.running {
+        return StepResult {
+            handled: 0
+            completed: s.take_completed()
+            closed_subscribers: take_closed_subscribers(mut s)
+            stopped: std.mem.replace(mut s.stopped_pending, false)
+        }
+    }
+    let handled: u64 = 0
+    if timeout_ns != .Some(0) {
+        sweep_deadlines(mut s, on_unwatch)
+        if finish_pending_stop(mut s, on_unwatch) {
+            return StepResult {
+                handled
+                completed: s.take_completed()
+                closed_subscribers: take_closed_subscribers(mut s)
+                stopped: std.mem.replace(mut s.stopped_pending, false)
+            }
+        }
+    }
+
+    let wait_ns: Option<u64> = if has_pending_events(s) { .Some(0) } else { effective_wait(s, timeout_ns) }
+    let ready = poll_once(mut s, wait_ns)?
+    if ready > 0 {
+        let now = std.sys.Clock.now()
+        let count = s.events.len()
+        for i in 0..count {
+            let ev = s.events[i]
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_clients(mut s, now, on_watch)
+            } else {
+                if ev.writable {
+                    if find_connection(s, ev.token.raw) is .Some(idx) {
+                        flush_connection(mut s, idx, now, on_unwatch)
+                    }
+                }
+                if ev.readable || ev.hangup || ev.error {
+                    if find_connection(s, ev.token.raw) is .Some(idx) {
+                        if read_and_handle<Req, Resp>(mut s, idx, now, on_unwatch, on_error, on_request) {
+                            handled += 1
+                        }
+                    }
+                }
+            }
+            if finish_pending_stop(mut s, on_unwatch) {
+                return StepResult {
+                    handled
+                    completed: s.take_completed()
+                    closed_subscribers: take_closed_subscribers(mut s)
+                    stopped: std.mem.replace(mut s.stopped_pending, false)
+                }
+            }
+        }
+    }
+
+    sweep_deadlines(mut s, on_unwatch)
+    let _ = finish_pending_stop(mut s, on_unwatch)
+    StepResult {
+        handled
+        completed: s.take_completed()
+        closed_subscribers: take_closed_subscribers(mut s)
+        stopped: std.mem.replace(mut s.stopped_pending, false)
+    }
+}
+
+/// Drains all immediately ready accepts, reads, writes, and expired deadlines without blocking.
+pub fn Server.drain<Req: std.Json, Resp: std.Json>(
+    mut s: Server,
+    on_error: (std.json.Bad) -> Resp,
+    on_request: (Req) -> Reply<Resp>
+) -> StepResult needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } fails { ipc.Error } {
+    s.drain_watching<Req, Resp>({ _ => {} }, { _ => {} }, on_error, on_request)?
+}
+
+/// Like `drain`, invoking `on_watch` / `on_unwatch` as client fds are accepted and closed.
+pub fn Server.drain_watching<Req: std.Json, Resp: std.Json>(
+    mut s: Server,
+    on_watch: (i32) -> (),
+    on_unwatch: (i32) -> (),
+    on_error: (std.json.Bad) -> Resp,
+    on_request: (Req) -> Reply<Resp>
+) -> StepResult needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } fails { ipc.Error } {
+    let total_handled: u64 = 0
+    let all_completed: Vec<u64> = []
+    let all_closed: Vec<u64> = []
+    for _ in 0..MAX_DRAIN_ROUNDS {
+        if !s.running && !has_pending_events(s) { break }
+        let before_conns = s.connections.len_linear()
+        let res = s.step_watching<Req, Resp>(.Some(0), on_watch, on_unwatch, on_error, on_request)?
+        total_handled += res.handled
+        for id in res.completed { all_completed.push(id) }
+        for id in res.closed_subscribers { all_closed.push(id) }
+        if res.stopped {
+            return StepResult { handled: total_handled, completed: move all_completed, closed_subscribers: move all_closed, stopped: true }
+        }
+        if s.events.is_empty() && s.connections.len_linear() == before_conns { break }
+    }
+    StepResult { handled: total_handled, completed: move all_completed, closed_subscribers: move all_closed, stopped: false }
+}
+
+/// Pull-based poll step for `ControlRequest` / `ControlResponse` daemons (used by `ipc.service.ControlSocket`).
+/// Waits at most `timeout_ns` (`.Some(0)` never blocks) and returns decoded requests, invalid requests,
+/// subscriber disconnect notifications, flushed tags, and stop notifications in order.
+pub fn Server.poll_events(mut s: Server, timeout_ns: Option<u64>) -> Vec<Event> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } fails { ipc.Error } {
+    let out: Vec<Event> = []
+    if !s.running {
+        collect_pending_events(mut s, mut out)
+        return out
+    }
+    if timeout_ns != .Some(0) {
+        sweep_deadlines(mut s) { _ => {} }
+        if finish_pending_stop(mut s, { _ => {} }) {
+            collect_pending_events(mut s, mut out)
+            return out
+        }
+    }
+
+    let wait_ns: Option<u64> = if has_pending_events(s) { .Some(0) } else { effective_wait(s, timeout_ns) }
+    let ready = poll_once(mut s, wait_ns)?
+    if ready > 0 {
+        let now = std.sys.Clock.now()
+        let count = s.events.len()
+        for i in 0..count {
+            let ev = s.events[i]
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_clients(mut s, now) { _ => {} }
+            } else {
+                if ev.writable {
+                    if find_connection(s, ev.token.raw) is .Some(idx) {
+                        flush_connection(mut s, idx, now) { _ => {} }
+                    }
+                }
+                if ev.readable || ev.hangup || ev.error {
+                    if find_connection(s, ev.token.raw) is .Some(idx) {
+                        read_for_event(mut s, idx, mut out)
+                    }
+                }
+            }
+            if finish_pending_stop(mut s, { _ => {} }) {
+                collect_pending_events(mut s, mut out)
+                return out
+            }
+        }
+    }
+
+    // If new connections were just accepted on a non-blocking poll, do one quick pass to surface
+    // immediately buffered requests without forcing a second caller poll.
+    if timeout_ns == .Some(0) && s.running && ready > 0 {
+        let ready2 = poll_once(mut s, .Some(0))?
+        if ready2 > 0 {
+            let now2 = std.sys.Clock.now()
+            let count2 = s.events.len()
+            for i in 0..count2 {
+                let ev = s.events[i]
+                if ev.token.raw != LISTENER_TOKEN {
+                    if ev.writable {
+                        if find_connection(s, ev.token.raw) is .Some(idx) {
+                            flush_connection(mut s, idx, now2) { _ => {} }
+                        }
+                    }
+                    if ev.readable || ev.hangup || ev.error {
+                        if find_connection(s, ev.token.raw) is .Some(idx) {
+                            read_for_event(mut s, idx, mut out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sweep_deadlines(mut s) { _ => {} }
+    let _ = finish_pending_stop(mut s, { _ => {} })
+    collect_pending_events(mut s, mut out)
+    out
+}
+
+/// Sends a reply to a request previously returned by `Server.poll_events`.
+pub fn Server.reply_event(
+    mut s: Server,
+    id: RequestId,
+    reply: Reply<ipc.message.ControlResponse>
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } {
+    if !s.running {
+        record_after_flush(mut s, reply.after_flush)
+        let _ = finish_pending_stop(mut s, { _ => {} })
+        return
+    }
+    let .Some(idx) = find_connection(s, id.raw) else {
+        record_after_flush(mut s, reply.after_flush)
+        let _ = finish_pending_stop(mut s, { _ => {} })
+        return
+    }
+    if reply.keep_open {
+        s.connections[idx].subscribed = true
+        s.connections[idx].idle_deadline_ns = .None
+    }
+    let line = encode_line<ipc.message.ControlResponse>(reply.response)
+    let now = std.sys.Clock.now()
+    enqueue_encoded(mut s, idx, move line, reply.after_flush, now) { _ => {} }
+    let _ = finish_pending_stop(mut s, { _ => {} })
+}
+
+priv fn collect_pending_events(mut s: Server, mut out: Vec<Event>) {
+    let closed = take_closed_subscribers(mut s)
+    for id in closed { out.push(.SubscriberClosed { id: RequestId { raw: id } }) }
+    let done = s.take_completed()
+    for tag in done { out.push(.Flushed(tag)) }
+    if std.mem.replace(mut s.stopped_pending, false) {
+        out.push(.Stopped)
+    }
+}
+
+priv fn validate_config(config: Config) fails { ipc.Error } {
+    ipc.validate_path(config.path)?
+    if config.connection_timeout_ns == 0 {
+        fail ipc.Error.InvalidConfig { message: "connection_timeout_ns must be positive." }
+    }
+    if config.write_timeout_ns == 0 {
+        fail ipc.Error.InvalidConfig { message: "write_timeout_ns must be positive." }
+    }
+}
+
+priv fn cleanup_start(mut s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    s.running = false
+    s.listener_raw = .None
+    if s.poller is .Some(_) {
+        let old = std.mem.replace(mut s.poller, .None)
+        match move old {
+            .Some(p) => close_poller_quiet(mut p)
+            .None => {}
+        }
+    }
+    if s.listener is .Some(_) {
+        let old = std.mem.replace(mut s.listener, .None)
+        match move old {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    remove_socket(mut s)
+    if s.lock_fd is .Some(_) {
+        let old = std.mem.replace(mut s.lock_fd, .None)
+        match move old {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
+}
+
+priv fn remove_socket(mut s: Server) needs { std.sys.Fs } {
+    let .Some(expected) = s.socket_id else { return }
+    s.socket_id = .None
+    let current: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(s.config.path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = current else { return }
+    if (st.mode & ipc.posix.S_IFMT) == ipc.posix.S_IFSOCK && st.file_id() == .Some(expected) {
+        let removed = try { std.sys.Fs.remove(s.config.path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = removed
+    }
+}
+
+priv fn effective_wait(s: Server, requested: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let dl = s.next_deadline_ns()
+    match requested {
+        .None => dl
+        .Some(req) => match dl {
+            .None => .Some(req)
+            .Some(d) => .Some(std.num.min(req, d))
+        }
+    }
+}
+
+priv fn poll_once(mut s: Server, timeout_ns: Option<u64>) -> u64 needs { std.sys.Poll, ipc.posix.Posix } fails { ipc.Error } {
+    if s.wake_kq is .Some(kq) {
+        ipc.posix.drain_kqueue(kq)
+    }
+    s.events.clear()
+    let old = std.mem.replace(mut s.poller, .None)
+    let .Some(poller) = old else { return 0 }
+    let res = try std.sys.Poll.wait(mut poller, mut s.events, timeout_ns)
+    s.poller = .Some(move poller)
+    match res {
+        .Ok(n) => n
+        .Err(err) => fail ipc.Error.Io { message: ipc.io_kind_message(err.kind) }
+    }
+}
+
+priv fn accept_clients(mut s: Server, now: u64, on_watch: (i32) -> ()) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let old_listener = std.mem.replace(mut s.listener, .None)
+    let .Some(listener) = move old_listener else { return }
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(client_fd) = move accepted else { break }
+
+        let allowed = if s.connections.len_linear() < MAX_CONNECTIONS {
+            try { std.sys.Unix.peer(client_fd)?.uid() == s.owner_uid } catch { std.sys.IoError { .. } => false }
+        } else {
+            false
+        }
+        if !allowed {
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        let nb_ok = try { std.sys.Net.set_nonblocking(client_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        let id = s.next_token
+        s.next_token += 1
+        let raw_fd = client_fd.borrow().raw_fd()
+        if !register_client_fd(mut s, client_fd.borrow(), id) {
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+        if s.wake_kq is .Some(kq) {
+            ipc.posix.kqueue_add_read(kq, raw_fd)
+        }
+
+        s.connections.push_linear(Connection {
+            id
+            fd: move client_fd
+            raw_fd
+            read_buf: std.bytes.Bytes.new()
+            subscribed: false
+            handling: false
+            writes: []
+            writable_armed: false
+            idle_deadline_ns: .Some(now + s.config.connection_timeout_ns)
+            write_deadline_ns: .None
+        })
+        on_watch(raw_fd)
+    }
+    replace_listener(mut s, .Some(move listener))
+}
+
+priv fn replace_listener(mut s: Server, move next: Option<std.os.Fd>) needs { std.sys.Net } {
+    let old = std.mem.replace(mut s.listener, move next)
+    match move old {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn replace_lock_fd(mut s: Server, move next: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut s.lock_fd, move next)
+    match move old {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn register_client_fd(mut s: Server, fd: std.os.BorrowedFd, id: u64) -> bool needs { std.sys.Poll } {
+    let old = std.mem.replace(mut s.poller, .None)
+    let .Some(poller) = old else { return false }
+    let ok = try {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    s.poller = .Some(move poller)
+    ok
+}
+
+priv fn modify_client_interest(mut s: Server, fd: std.os.BorrowedFd, id: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let old = std.mem.replace(mut s.poller, .None)
+    let .Some(poller) = old else { return false }
+    let ok = try {
+        std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: id }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    s.poller = .Some(move poller)
+    ok
+}
+
+priv fn deregister_client_fd(mut s: Server, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let old = std.mem.replace(mut s.poller, .None)
+    let .Some(poller) = old else { return }
+    let ok = try { std.sys.Poll.deregister_fd(mut poller, fd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+    s.poller = .Some(move poller)
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let ok = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+priv fn read_line_from_connection(mut s: Server, idx: u64, on_unwatch: (i32) -> ()) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    loop {
+        let buf = std.mem.replace(mut s.connections[idx].read_buf, std.bytes.Bytes.new())
+        let res = try std.sys.Net.recv_upto(s.connections[idx].fd, mut buf, READ_CHUNK_BYTES)
+        s.connections[idx].read_buf = move buf
+        let n = match res {
+            .Ok(count) => count
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    return .None
+                } else {
+                    disconnect_at(mut s, idx, on_unwatch)
+                    return .None
+                }
+            }
+        }
+        if n == 0 {
+            disconnect_at(mut s, idx, on_unwatch)
+            return .None
+        }
+        if s.connections[idx].handling {
+            disconnect_at(mut s, idx, on_unwatch)
+            return .None
+        }
+        if s.connections[idx].read_buf.len() > MAX_REQUEST_BYTES {
+            disconnect_at(mut s, idx, on_unwatch)
+            return .None
+        }
+        if find_newline(s.connections[idx].read_buf.view_of()) is .Some(nl) {
+            s.connections[idx].handling = true
+            let view = s.connections[idx].read_buf.view_of()
+            let line: Vec<u8> = Vec.with_capacity<u8>(nl)
+            for i in 0..nl { line.push(view[i]) }
+            return .Some(move line)
+        }
+    }
+}
+
+priv fn read_and_handle<Req: std.Json, Resp: std.Json>(
+    mut s: Server,
+    idx: u64,
+    now: u64,
+    on_unwatch: (i32) -> (),
+    on_error: (std.json.Bad) -> Resp,
+    on_request: (Req) -> Reply<Resp>
+) -> bool needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let .Some(line) = read_line_from_connection(mut s, idx, on_unwatch) else { return false }
+    let decoded = try std.json.decode_bytes<Req>(line)
+    match decoded {
+        .Ok(req) => {
+            let reply = on_request(req)
+            if reply.keep_open {
+                s.connections[idx].subscribed = true
+                s.connections[idx].idle_deadline_ns = .None
+            }
+            let encoded = encode_line<Resp>(reply.response)
+            enqueue_encoded(mut s, idx, move encoded, reply.after_flush, now, on_unwatch)
+            true
+        }
+        .Err(bad) => {
+            let resp = on_error(bad)
+            let encoded = encode_line<Resp>(resp)
+            enqueue_encoded(mut s, idx, move encoded, .None, now, on_unwatch)
+            true
+        }
+    }
+}
+
+priv fn read_for_event(mut s: Server, idx: u64, mut out: Vec<Event>) needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let conn_id = s.connections[idx].id
+    let .Some(line) = read_line_from_connection(mut s, idx, { _ => {} }) else { return }
+    let decoded = try std.json.decode_bytes<ipc.message.ControlRequest>(line)
+    match decoded {
+        .Ok(request) => out.push(.Request { id: RequestId { raw: conn_id }, request: move request })
+        .Err(bad) => out.push(.InvalidRequest { id: RequestId { raw: conn_id }, error: bad.format() })
+    }
+}
+
+priv fn enqueue_encoded(
+    mut s: Server,
+    idx: u64,
+    move data: std.bytes.Bytes,
+    after_flush: AfterFlush,
+    now: u64,
+    on_unwatch: (i32) -> ()
+) needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let pending_bytes: u64 = 0
+    for w in s.connections[idx].writes {
+        pending_bytes += w.data.len() - w.offset
+    }
+    if s.connections[idx].writes.len() >= MAX_QUEUED_WRITES || data.len() > MAX_PENDING_WRITE_BYTES - pending_bytes {
+        record_after_flush(mut s, after_flush)
+        disconnect_at(mut s, idx, on_unwatch)
+        return
+    }
+    s.connections[idx].writes.push(QueuedWrite { data: move data, offset: 0, after_flush })
+    flush_connection(mut s, idx, now, on_unwatch)
+}
+
+priv fn flush_connection(mut s: Server, idx: u64, now: u64, on_unwatch: (i32) -> ()) needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let done: u64 = 0
+    let total = s.connections[idx].writes.len()
+    while done < total {
+        let sent: Option<u64> = try {
+            .Some(std.sys.Net.send_from(s.connections[idx].fd, s.connections[idx].writes[done].data, s.connections[idx].writes[done].offset)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .None
+                } else {
+                    if done > 0 { s.connections[idx].writes.drop_front(done) }
+                    disconnect_at(mut s, idx, on_unwatch)
+                    return
+                }
+            }
+        }
+        let .Some(n) = sent else {
+            if done > 0 { s.connections[idx].writes.drop_front(done) }
+            if !s.connections[idx].writable_armed {
+                let conn_id = s.connections[idx].id
+                let raw_fd = s.connections[idx].raw_fd
+                let interest = std.sys.Interest.of(.Readable).with(.Writable)
+                if !modify_client_interest(mut s, s.connections[idx].fd.borrow(), conn_id, interest) {
+                    disconnect_at(mut s, idx, on_unwatch)
+                    return
+                }
+                if s.wake_kq is .Some(kq) {
+                    ipc.posix.kqueue_add_write(kq, raw_fd)
+                }
+                s.connections[idx].writable_armed = true
+                s.connections[idx].write_deadline_ns = .Some(now + s.config.write_timeout_ns)
+            }
+            return
+        }
+        if n == 0 {
+            if done > 0 { s.connections[idx].writes.drop_front(done) }
+            disconnect_at(mut s, idx, on_unwatch)
+            return
+        }
+        s.connections[idx].writes[done].offset += n
+        if s.connections[idx].writes[done].offset < s.connections[idx].writes[done].data.len() {
+            continue
+        }
+        let after_flush = s.connections[idx].writes[done].after_flush
+        done += 1
+        record_after_flush(mut s, after_flush)
+        if !s.connections[idx].subscribed {
+            s.connections[idx].writes.drop_front(done)
+            disconnect_at(mut s, idx, on_unwatch)
+            return
+        }
+    }
+    s.connections[idx].writes.clear()
+    if s.connections[idx].writable_armed {
+        let conn_id = s.connections[idx].id
+        let raw_fd = s.connections[idx].raw_fd
+        let _ = modify_client_interest(mut s, s.connections[idx].fd.borrow(), conn_id, std.sys.Interest.of(.Readable))
+        if s.wake_kq is .Some(kq) {
+            ipc.posix.kqueue_del_write(kq, raw_fd)
+        }
+        s.connections[idx].writable_armed = false
+    }
+    s.connections[idx].write_deadline_ns = .None
+}
+
+priv fn sweep_deadlines(mut s: Server, on_unwatch: (i32) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } {
+    let now = std.sys.Clock.now()
+    let expired: Vec<u64> = []
+    for i in 0..s.connections.len_linear() {
+        let idle_due = if !s.connections[i].subscribed {
+            if s.connections[i].idle_deadline_ns is .Some(dl) { now >= dl } else { false }
+        } else {
+            false
+        }
+        let write_due = if s.connections[i].write_deadline_ns is .Some(dl) { now >= dl } else { false }
+        if idle_due || write_due {
+            expired.push(s.connections[i].id)
+        }
+    }
+    for id in expired {
+        if find_connection(s, id) is .Some(idx) {
+            disconnect_at(mut s, idx, on_unwatch)
+        }
+    }
+}
+
+priv fn disconnect_at(mut s: Server, idx: u64, on_unwatch: (i32) -> ()) needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let conn = try { s.connections.swap_remove(idx)? } catch { std.NotFound { .. } => return }
+    dispose_connection(mut s, move conn, on_unwatch)
+}
+
+priv fn dispose_connection(mut s: Server, move conn: Connection, on_unwatch: (i32) -> ()) needs { std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    let Connection { id, fd, raw_fd, read_buf, subscribed, handling, writes, writable_armed, idle_deadline_ns, write_deadline_ns } = move conn
+    let _ = read_buf
+    let _ = handling
+    let _ = idle_deadline_ns
+    let _ = write_deadline_ns
+    if subscribed {
+        s.closed_subscribers.push(id)
+    }
+    deregister_client_fd(mut s, fd.borrow())
+    if s.wake_kq is .Some(kq) {
+        ipc.posix.kqueue_del_read(kq, raw_fd)
+        if writable_armed {
+            ipc.posix.kqueue_del_write(kq, raw_fd)
+        }
+    }
+    on_unwatch(raw_fd)
+    std.sys.Net.close_quiet(move fd)
+    for w in writes {
+        record_after_flush(mut s, w.after_flush)
+    }
+}
+
+priv fn record_after_flush(mut s: Server, after_flush: AfterFlush) {
+    match after_flush {
+        .None => {}
+        .Stop => { s.stop_requested = true }
+        .Notify(tag) => s.completed.push(tag)
+    }
+}
+
+priv fn finish_pending_stop(mut s: Server, on_unwatch: (i32) -> ()) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    if !s.stop_requested { return false }
+    if !s.running {
+        s.stop_requested = false
+        return false
+    }
+    s.stop_watching(on_unwatch)
+    s.stopped_pending = true
+    true
+}
+
+priv fn find_connection(s: Server, id: u64) -> Option<u64> {
+    for i in 0..s.connections.len_linear() {
+        if s.connections[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn encode_line<T: std.Json>(value: T) -> std.bytes.Bytes {
+    let encoded = std.json.encode<T>(value)
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    out.push_str(encoded)
+    out.push_byte('\n')
+    out
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len {
+        if bytes[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn min_opt(current: Option<u64>, candidate: u64) -> Option<u64> {
+    if current is .Some(v) { .Some(std.num.min(v, candidate)) } else { .Some(candidate) }
+}

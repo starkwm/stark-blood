@@ -1,0 +1,965 @@
+/// Live Unix-domain socket tests porting `ControlSocketTests.swift` from Swift `StarkIPC`.
+namespace ipc.server
+
+priv fn make_socket_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stamp = std.sys.Clock.now() % 1_000_000_000
+    let dir = "/tmp/si-$tag-$stamp"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+priv fn repeat_byte_str(ch: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count * ch.len())
+    for _ in 0..count { b.push_str(ch) }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn err_response(bad: std.json.Bad) -> ipc.message.ControlResponse {
+    ipc.message.ControlResponse.failure(bad.format())
+}
+
+priv fn err_string(bad: std.json.Bad) -> str {
+    bad.format()
+}
+
+priv fn unwrap_server_err(move res: Result<Server, ipc.Error>) -> Option<ipc.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    match move res {
+        .Ok(s) => {
+            Server.close(move s)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "validate_path rejects empty, oversized, and NUL paths" {
+    assert (try ipc.validate_path("")) is .Err(ipc.Error.InvalidPath { .. })
+    assert (try ipc.validate_path(repeat_byte_str("x", 200))) is .Err(ipc.Error.InvalidPath { .. })
+
+    let with_nul = std.bytes.Bytes.new()
+    with_nul.push_str("/tmp/test")
+    with_nul.push_byte(0u8)
+    with_nul.push_str("ignored")
+    let nul_str = with_nul.to_str()?
+    assert (try ipc.validate_path(nul_str)) is .Err(ipc.Error.InvalidPath { .. })
+
+    ipc.validate_path("/tmp/ok.sock")?
+}
+
+test "server serves requests, enforces 0600 permissions, and rejects a second server" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("rt")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        assert unwrap_server_err(try Server.open(Config { path: path.clone() })) is .Some(ipc.Error.AlreadyRunning { .. })
+
+        let client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone() })?
+        defer ipc.client.Client.close(move client)
+        client.send_request(ipc.message.ControlRequest { command: "hello" })?
+
+        let step = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { req =>
+            Reply { response: ipc.message.ControlResponse.with_value(.Str { value: req.command.clone() }) }
+        }?
+        assert step.handled == 1
+
+        let response = client.receive_response()?
+        assert response.ok
+        assert response.value == .Some(.Str { value: "hello" })
+
+        let .Some(info) = ipc.posix.lstat_path(path)? else { assert false; return }
+        assert info.is_socket()
+        assert (info.mode & 0o777u16) == 0o600u16
+
+        server.stop()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "server preserves an existing regular file at socket path" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("reg")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+        std.sys.write_text(path, "keep")?
+
+        assert unwrap_server_err(try Server.open(Config { path: path.clone() })) is .Some(ipc.Error.UnsafePath { .. })
+        assert std.sys.Fs.read_text(path)? == "keep"
+    }
+}
+
+test "server repeated starts, repeated stops, restart, and replacement succeed" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("life")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        {
+            let server = Server.new(Config { path: path.clone() })?
+            defer Server.close(move server)
+            server.start()?
+            server.start()?
+            assert server.is_running()
+
+            server.stop()
+            server.stop()
+            assert !server.is_running()
+
+            server.start()?
+            assert server.is_running()
+        }
+        assert !std.sys.Fs.exists(path)?
+
+        let replacement = Server.open(Config { path: path.clone() })?
+        Server.close(move replacement)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "failed start refuses symlinks and releases lock" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("sym")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+        let target = "$dir/keep"
+        std.sys.write_text(target, "keep")?
+        std.sys.Fs.symlink(target, path)?
+
+        let server = Server.new(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        assert (try server.start()) is .Err(ipc.Error.UnsafePath { .. })
+        std.sys.Fs.remove(path)?
+        server.start()?
+        server.stop()
+
+        let lock_path = "$path.lock"
+        std.sys.Fs.remove(lock_path)?
+        std.sys.Fs.symlink(target, lock_path)?
+        assert (try server.start()) is .Err(ipc.Error.AlreadyRunning { .. })
+        assert std.sys.Fs.read_text(target)? == "keep"
+
+        std.sys.Fs.remove(lock_path)?
+        server.start()?
+        server.stop()
+    }
+}
+
+test "stop preserves a replacement regular file" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("repf")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, "replacement")?
+
+        server.stop()
+        assert std.sys.Fs.read_text(path)? == "replacement"
+    }
+}
+
+test "stop preserves a replacement socket with a different inode" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("reps")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        std.sys.Fs.remove(path)?
+        let other = std.sys.Unix.listen(path, 16)?
+        defer std.sys.Net.close_quiet(move other)
+
+        let before = std.sys.Fs.stat(path)?
+        server.stop()
+        let after = std.sys.Fs.stat(path)?
+        assert before.file_id() == after.file_id()
+    }
+}
+
+test "server assembles split requests and returns error response for malformed JSON" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("split")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        for valid in [true, false] {
+            let payload = if valid { r#"{"command":"query","arguments":[]}"# } else { "{broken}" }
+            let client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 2_000 })?
+            defer ipc.client.Client.close(move client)
+
+            // Send first 2 bytes, drain server (incomplete line), then send the rest + newline.
+            client.send_raw(payload[0..2])?
+            let s1 = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply { response: ipc.message.ControlResponse.success() }
+            }?
+            assert s1.handled == 0
+
+            let rest = std.bytes.Bytes.new()
+            rest.push_str(payload[2..payload.len()])
+            rest.push_byte('\n')
+            client.send_raw(rest.view_of())?
+
+            let s2 = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply { response: ipc.message.ControlResponse.success() }
+            }?
+            assert s2.handled == 1
+
+            let resp = client.receive_response()?
+            assert resp.ok == valid
+            if !valid {
+                assert resp.error is .Some(_)
+            }
+        }
+    }
+}
+
+test "server disconnects oversized requests immediately (before idle timeout) and disconnects idle connections on timeout" {
+    provide { std.sys.Host, ipc.posix.Posix, std.tasks.PoolTasks } {
+        let dir = make_socket_dir("lim")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        // 1. Oversized request (> 128 KiB without newline) with a long 5s idle timeout:
+        //    proves the 128 KiB cap drops the client well before the idle timeout.
+        {
+            let server = Server.open(Config {
+                path: path.clone()
+                connection_timeout_ns: 5_000_000_000
+            })?
+            defer Server.close(move server)
+
+            let ch = std.sync.Channel.new<ipc.client.Client>(1)
+            defer close_client_channel(move ch)
+            {
+                let big_client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 2_000 })?
+                push_client(ch, move big_client)
+            }
+            let started = std.sys.Clock.now()
+            scope {
+                let writer = fork {
+                    let got_c = try ch.recv()
+                    match move got_c {
+                        .Ok(c) => {
+                            let big = std.bytes.Bytes.with_capacity(131_073)
+                            for _ in 0..131_073 { big.push_byte('A') }
+                            let _ = (try c.send_raw(big.view_of())).is_ok()
+                            let eof = try c.receive_line()
+                            ipc.client.Client.close(move c)
+                            eof
+                        }
+                        .Err(_) => Result<Vec<u8>, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut)
+                    }
+                }
+                let step_err: Option<ipc.Error> = .None
+                for _ in 0..100 {
+                    let step_res = try server.step<ipc.message.ControlRequest, ipc.message.ControlResponse>(
+                        .Some(20_000_000),
+                        err_response,
+                        { _ => Reply { response: ipc.message.ControlResponse.success() } }
+                    )
+                    match step_res {
+                        .Ok(_) => {}
+                        .Err(e) => { step_err = .Some(e); break }
+                    }
+                    if server.connection_count() == 0 && std.sys.Clock.now() - started > 20_000_000 { break }
+                }
+                let eof = std.tasks.Task.join_ok(move writer)
+                if step_err is .Some(e) { fail e }
+                assert eof == .Err(ipc.Error.ClosedOrTimedOut)
+            }
+            assert server.connection_count() == 0
+            assert std.sys.Clock.now() - started < 2_000_000_000
+        }
+
+        // 2. Idle connection -> disconnected after connection_timeout_ns.
+        {
+            let server = Server.open(Config {
+                path: path.clone()
+                connection_timeout_ns: 150_000_000
+            })?
+            defer Server.close(move server)
+
+            let idle = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 1_000 })?
+            defer ipc.client.Client.close(move idle)
+            let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply { response: ipc.message.ControlResponse.success() }
+            }?
+            assert server.connection_count() == 1
+            assert server.next_deadline_ns() is .Some(_)
+
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply { response: ipc.message.ControlResponse.success() }
+            }?
+            assert server.connection_count() == 0
+            assert (try idle.receive_line()) is .Err(ipc.Error.ClosedOrTimedOut)
+        }
+    }
+}
+
+test "streaming subscriptions outlive request deadline, fan out broadcasts, and clean up on disconnect" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("sub")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config {
+            path: path.clone()
+            connection_timeout_ns: 150_000_000
+        })?
+        defer Server.close(move server)
+
+        let c2 = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), streaming: true })?
+        defer ipc.client.Client.close(move c2)
+
+        {
+            let c1 = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), streaming: true })?
+            defer ipc.client.Client.close(move c1)
+
+            c1.send_request(ipc.message.ControlRequest { command: "subscribe" })?
+            c2.send_request(ipc.message.ControlRequest { command: "subscribe" })?
+
+            let step = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply {
+                    response: ipc.message.ControlResponse.with_value(.Str { value: "ready" })
+                    keep_open: true
+                }
+            }?
+            assert step.handled == 2
+            assert server.subscriber_count() == 2
+            assert server.next_deadline_ns() is .None
+
+            assert c1.receive_response()?.value == .Some(.Str { value: "ready" })
+            assert c2.receive_response()?.value == .Some(.Str { value: "ready" })
+
+            // Wait past the 150ms initial request deadline — subscribers stay alive.
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply { response: ipc.message.ControlResponse.success() }
+            }?
+            assert server.subscriber_count() == 2
+
+            server.publish<ipc.message.ControlResponse>(ipc.message.ControlResponse.with_value(std.json.Value.from_u64(1)))
+            server.publish<ipc.message.ControlResponse>(ipc.message.ControlResponse.with_value(std.json.Value.from_u64(2)))
+
+            assert c1.receive_response()?.value == .Some(std.json.Value.from_u64(1))
+            assert c1.receive_response()?.value == .Some(std.json.Value.from_u64(2))
+            assert c2.receive_response()?.value == .Some(std.json.Value.from_u64(1))
+            assert c2.receive_response()?.value == .Some(std.json.Value.from_u64(2))
+        }
+
+        // c1 closed on exiting the block; verify server cleans up subscriber count and drains closed_subscribers.
+        let closed_step = server.step<ipc.message.ControlRequest, ipc.message.ControlResponse>(.Some(200_000_000), err_response) { _ =>
+            Reply { response: ipc.message.ControlResponse.success() }
+        }?
+        assert server.subscriber_count() == 1
+        assert closed_step.closed_subscribers.len() == 1
+        let next_step = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+            Reply { response: ipc.message.ControlResponse.success() }
+        }?
+        assert next_step.closed_subscribers.is_empty()
+
+        server.stop()
+        assert (try c2.receive_line()) is .Err(ipc.Error.ClosedOrTimedOut)
+    }
+}
+
+test "client receive_line rejects oversized replies, server enforces write cap, and raw line bytes are preserved" {
+    provide { std.sys.Host, ipc.posix.Posix, std.tasks.PoolTasks } {
+        let dir = make_socket_dir("cap")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        // 1. Verify raw bytes preserved on a normal reply.
+        let raw_client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone() })?
+        defer ipc.client.Client.close(move raw_client)
+        raw_client.send<i64>(1)?
+        let _ = server.drain<i64, str>(err_string) { _ => Reply { response: "exact-bytes" } }?
+        let raw_line = raw_client.receive_line()?
+        assert std.text.from_utf8(raw_line)? == r#""exact-bytes""#
+
+        // 2. Server enforces its 1 MiB pending write cap and disconnects the client.
+        let cap_client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 2_000 })?
+        defer ipc.client.Client.close(move cap_client)
+        cap_client.send<i64>(2)?
+        let huge = repeat_byte_str("x", 1_048_576)
+        let _ = server.drain<i64, str>(err_string) { _ => Reply { response: huge.clone() } }?
+        assert server.connection_count() == 0
+        assert (try cap_client.receive_line()) is .Err(ipc.Error.ClosedOrTimedOut)
+
+        // 3. Client.receive_line enforces its own 1 MiB cap against a raw peer sending > 1 MiB.
+        let raw_path = "$dir/raw.sock"
+        let listener = std.sys.Unix.listen(raw_path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let ch = std.sync.Channel.new<ipc.client.Client>(1)
+        defer close_client_channel(move ch)
+        {
+            let big_client = ipc.client.Client.connect_with(ipc.client.Options { path: raw_path.clone(), timeout_ms: 3_000 })?
+            push_client(ch, move big_client)
+        }
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+
+        scope {
+            let reader = fork {
+                let got_c = try ch.recv()
+                match move got_c {
+                    .Ok(c) => {
+                        let res = try c.receive_line()
+                        ipc.client.Client.close(move c)
+                        res
+                    }
+                    .Err(_) => Result<Vec<u8>, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut)
+                }
+            }
+            let chunk = std.bytes.Bytes.with_capacity(8_192)
+            for _ in 0..8_192 { chunk.push_byte('x') }
+            // 129 * 8_192 = 1_056_768 > 1_048_576
+            for _ in 0..129 {
+                let write_res = try std.sys.Net.send(peer, chunk.view_of())
+                if write_res.is_err() { break }
+            }
+            let got = std.tasks.Task.join_ok(move reader)
+            assert got == .Err(ipc.Error.ResponseTooLarge)
+        }
+    }
+}
+
+priv fn push_client(ch: std.sync.Channel<ipc.client.Client>, move c: ipc.client.Client) needs { std.sys.Net, std.sys.Poll } {
+    match move ch.try_send(move c) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            ipc.client.Client.close(move item)
+            assert false
+        }
+    }
+}
+
+priv fn close_client_channel(move ch: std.sync.Channel<ipc.client.Client>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Channel.close_drain(move ch) { move c => ipc.client.Client.close(move c) }
+}
+
+test "publish preserves order of large replies and stop flushes large reply before closing" {
+    provide { std.sys.Host, ipc.posix.Posix, std.tasks.PoolTasks } {
+        let dir = make_socket_dir("big")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        // 1. Ordered large broadcasts to a subscriber.
+        let ch1 = std.sync.Channel.new<ipc.client.Client>(1)
+        defer close_client_channel(move ch1)
+        {
+            let sub = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 3_000 })?
+            errdefer ipc.client.Client.close(move sub)
+            sub.send<i64>(1)?
+            let _ = server.drain<i64, str>(err_string) { _ => Reply { response: "ready", keep_open: true } }?
+            assert sub.receive<str>()? == "ready"
+            push_client(ch1, move sub)
+        }
+
+        let first = repeat_byte_str("a", 200_000)
+        let second = repeat_byte_str("b", 200_000)
+        server.publish<str>(first.clone())
+        server.publish<str>(second.clone())
+
+        scope {
+            let t = fork {
+                let got_c = try ch1.recv()
+                match move got_c {
+                    .Ok(c) => {
+                        let r1 = try c.receive<str>()
+                        let r2 = try c.receive<str>()
+                        ipc.client.Client.close(move c)
+                        (r1, r2)
+                    }
+                    .Err(_) => (Result<str, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut), Result<str, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut))
+                }
+            }
+            let step_err: Option<ipc.Error> = .None
+            for _ in 0..200 {
+                if !server.has_pending_writes() { break }
+                let step_res = try server.step<i64, str>(.Some(20_000_000), err_string, { _ => Reply { response: "" } })
+                match step_res {
+                    .Ok(_) => {}
+                    .Err(e) => { step_err = .Some(e); break }
+                }
+            }
+            let (r1, r2) = std.tasks.Task.join_ok(move t)
+            if step_err is .Some(e) { fail e }
+            assert r1 == .Ok(first)
+            assert r2 == .Ok(second)
+        }
+
+        // 2. Large reply with AfterFlush.Stop flushes completely before server stops and removes socket.
+        let payload = repeat_byte_str("x", 800_000)
+        let ch2 = std.sync.Channel.new<ipc.client.Client>(1)
+        defer close_client_channel(move ch2)
+        {
+            let stopper = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 3_000 })?
+            errdefer ipc.client.Client.close(move stopper)
+            stopper.send<i64>(99)?
+            push_client(ch2, move stopper)
+        }
+        let s0 = server.drain<i64, str>(err_string) { _ =>
+            Reply { response: payload.clone(), after_flush: .Stop }
+        }?
+        // An 800 KiB reply exceeds socket buffer, so server stays running until flushed.
+        assert !s0.stopped
+        assert server.is_running()
+        assert server.has_pending_writes()
+
+        scope {
+            let t = fork {
+                let got_c = try ch2.recv()
+                match move got_c {
+                    .Ok(c) => {
+                        let got = try c.receive<str>()
+                        let eof = try c.receive_line()
+                        ipc.client.Client.close(move c)
+                        (got, eof)
+                    }
+                    .Err(_) => (Result<str, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut), Result<Vec<u8>, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut))
+                }
+            }
+            let saw_stopped = false
+            let step_err: Option<ipc.Error> = .None
+            for _ in 0..400 {
+                if !server.is_running() { break }
+                let step_res = try server.step<i64, str>(.Some(20_000_000), err_string, { _ => Reply { response: "" } })
+                match step_res {
+                    .Ok(res) => { if res.stopped { saw_stopped = true } }
+                    .Err(e) => { step_err = .Some(e); break }
+                }
+            }
+            let (got, eof) = std.tasks.Task.join_ok(move t)
+            if step_err is .Some(e) { fail e }
+            assert got == .Ok(payload)
+            assert eof == .Err(ipc.Error.ClosedOrTimedOut)
+            assert saw_stopped
+        }
+        assert !server.is_running()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "stalled subscriber does not block other requests and disconnects after write timeout" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("stall")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config {
+            path: path.clone()
+            write_timeout_ns: 200_000_000
+        })?
+        defer Server.close(move server)
+
+        let payload = repeat_byte_str("x", 800_000)
+        let stalled = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 1_000 })?
+        defer ipc.client.Client.close(move stalled)
+        stalled.send<i64>(1)?
+        let s1 = server.drain<i64, str>(err_string) { req =>
+            if req == 1 {
+                Reply { response: payload.clone(), keep_open: true, after_flush: .Notify(77) }
+            } else {
+                Reply { response: "ok" }
+            }
+        }?
+        assert s1.completed.is_empty()
+        assert server.has_pending_writes()
+
+        // A second client succeeds immediately while the first subscriber is stalled.
+        let fast = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 1_000 })?
+        defer ipc.client.Client.close(move fast)
+        fast.send<i64>(2)?
+        let s2 = server.drain<i64, str>(err_string) { req =>
+            if req == 1 {
+                Reply { response: payload.clone(), keep_open: true, after_flush: .Notify(77) }
+            } else {
+                Reply { response: "ok" }
+            }
+        }?
+        assert fast.receive<str>()? == "ok"
+        assert s2.completed.is_empty()
+
+        // After write_timeout_ns elapses, stalled subscriber is dropped and Notify(77) fires once.
+        std.sys.Clock.sleep(std.time.millis(250))
+        let s3 = server.drain<i64, str>(err_string) { _ => Reply { response: "ok" } }?
+        assert s3.completed == [77]
+        assert server.subscriber_count() == 0
+
+        let s4 = server.drain<i64, str>(err_string) { _ => Reply { response: "ok" } }?
+        assert s4.completed.is_empty()
+    }
+}
+
+test "ControlSocket live layer matches fake event sequence and does not block on pending completions" {
+    provide { std.sys.Host, ipc.Live } {
+        let dir = make_socket_dir("live")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let sock = ipc.service.ControlSocket.open(Config { path: path.clone() })?
+        defer ipc.service.ControlSocket.close(move sock)
+        assert ipc.service.ControlSocket.is_running(sock)
+        assert ipc.service.ControlSocket.poll_fd(sock) is .Some(_)
+        assert ipc.service.ControlSocket.listener_fd(sock) is .Some(_)
+
+        // 1. Valid request with AfterFlush.Notify(42): next poll(.None) must return .Flushed(42) immediately.
+        let c1 = ipc.client.Client.connect(path, "demo", false, 2_000)?
+        defer ipc.client.Client.close(move c1)
+        c1.send_request(ipc.message.ControlRequest { command: "ping" })?
+
+        let ev1 = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert ev1.len() == 1
+        match ev1[0] {
+            .Request { id, request } => {
+                assert request.command == "ping"
+                ipc.service.ControlSocket.reply(sock, id, Reply {
+                    response: ipc.message.ControlResponse.success()
+                    after_flush: .Notify(42)
+                })
+            }
+            _ => { assert false }
+        }
+        assert c1.receive_response()?.ok
+        assert ipc.service.ControlSocket.poll(sock, .None)? == [.Flushed(42)]
+
+        // 2. Invalid JSON surfaces Event.InvalidRequest and replies with error response.
+        let c_bad = ipc.client.Client.connect(path, "demo", false, 2_000)?
+        defer ipc.client.Client.close(move c_bad)
+        c_bad.send_raw("{broken}\n")?
+        let ev_bad = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert ev_bad.len() == 1
+        match ev_bad[0] {
+            .InvalidRequest { id, error } => {
+                assert !error.is_empty()
+                ipc.service.ControlSocket.reply(sock, id, Reply {
+                    response: ipc.message.ControlResponse.failure(error)
+                })
+            }
+            _ => { assert false }
+        }
+        assert !c_bad.receive_response()?.ok
+
+        // 3. Subscription disconnect emits SubscriberClosed.
+        let sub_id: u64 = 0
+        {
+            let sub = ipc.client.Client.connect(path, "demo", true, 2_000)?
+            defer ipc.client.Client.close(move sub)
+            sub.send_request(ipc.message.ControlRequest { command: "sub" })?
+            let ev_sub = ipc.service.ControlSocket.poll(sock, .Some(0))?
+            assert ev_sub.len() == 1
+            match ev_sub[0] {
+                .Request { id, .. } => {
+                    sub_id = id.raw
+                    ipc.service.ControlSocket.reply(sock, id, Reply {
+                        response: ipc.message.ControlResponse.success()
+                        keep_open: true
+                    })
+                }
+                _ => { assert false }
+            }
+            assert sub.receive_response()?.ok
+            assert ipc.service.ControlSocket.subscriber_count(sock) == 1
+        }
+        assert ipc.service.ControlSocket.poll(sock, .Some(200_000_000))? == [.SubscriberClosed { id: RequestId { raw: sub_id } }]
+        assert ipc.service.ControlSocket.subscriber_count(sock) == 0
+
+        // 4. Immediate AfterFlush.Stop flushes reply, stops server, and emits .Stopped exactly once.
+        let stop_client = ipc.client.Client.connect(path, "demo", false, 2_000)?
+        defer ipc.client.Client.close(move stop_client)
+        stop_client.send_request(ipc.message.ControlRequest { command: "stop" })?
+
+        let ev_stop = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert ev_stop.len() == 1
+        match ev_stop[0] {
+            .Request { id, request } => {
+                assert request.command == "stop"
+                ipc.service.ControlSocket.reply(sock, id, Reply {
+                    response: ipc.message.ControlResponse.with_value(.Str { value: "stopping" })
+                    after_flush: .Stop
+                })
+            }
+            _ => { assert false }
+        }
+
+        assert stop_client.receive_response()?.value == .Some(.Str { value: "stopping" })
+        assert !ipc.service.ControlSocket.is_running(sock)
+        assert !std.sys.Fs.exists(path)?
+        assert ipc.service.ControlSocket.poll(sock, .None)? == [.Stopped]
+        assert ipc.service.ControlSocket.poll(sock, .None)?.is_empty()
+    }
+}
+
+test "client receive_line handles consecutive near-limit frames in one buffer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = make_socket_dir("consec")?
+        defer remove_dir_quiet(dir)
+        let raw_path = "$dir/raw.sock"
+
+        let listener = std.sys.Unix.listen(raw_path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let ch = std.sync.Channel.new<ipc.client.Client>(1)
+        defer close_client_channel(move ch)
+        {
+            let client = ipc.client.Client.connect_with(ipc.client.Options { path: raw_path.clone(), timeout_ms: 3_000 })?
+            push_client(ch, move client)
+        }
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+
+        let first_len: u64 = 1_045_000
+        scope {
+            let reader = fork {
+                let got_c = try ch.recv()
+                match move got_c {
+                    .Ok(c) => {
+                        let l1 = try c.receive_line()
+                        let l2 = try c.receive_line()
+                        ipc.client.Client.close(move c)
+                        (l1, l2)
+                    }
+                    .Err(_) => (
+                        Result<Vec<u8>, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut),
+                        Result<Vec<u8>, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut)
+                    )
+                }
+            }
+            // Write 1_045_000 'a' + '\n' + 4_000 'b' + '\n' back-to-back so the two frames exceed 1 MiB combined
+            // while each individual frame stays under 1 MiB.
+            let body = std.bytes.Bytes.with_capacity(first_len + 4_002)
+            for _ in 0..first_len { body.push_byte('a') }
+            body.push_byte('\n')
+            for _ in 0..4_000 { body.push_byte('b') }
+            body.push_byte('\n')
+            let send_res = try std.sys.Net.send(peer, body.view_of())
+            let (l1, l2) = std.tasks.Task.join_ok(move reader)
+            assert send_res.is_ok()
+            match l1 {
+                .Ok(bytes) => assert bytes.len() == first_len
+                .Err(_) => assert false
+            }
+            match l2 {
+                .Ok(bytes) => assert bytes.len() == 4_000
+                .Err(_) => assert false
+            }
+        }
+    }
+}
+
+priv fn close_clients(move clients: Vec<ipc.client.Client>) needs { std.sys.Net, std.sys.Poll } {
+    std.Vec.drain_with(move clients) { move c => ipc.client.Client.close(move c) }
+}
+
+test "server enforces max 32 connections and max 256 queued writes" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("caps")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        // 1. Max 32 connections: accept 32, reject 33rd.
+        {
+            let server = Server.open(Config { path: path.clone() })?
+            defer Server.close(move server)
+
+            let clients = Vec.new_linear<ipc.client.Client>()
+            defer close_clients(move clients)
+            for _ in 0..32 {
+                let c = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 1_000 })?
+                clients.push_linear(move c)
+                let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                    Reply { response: ipc.message.ControlResponse.success() }
+                }?
+            }
+            assert server.connection_count() == 32
+
+            let extra = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 1_000 })?
+            defer ipc.client.Client.close(move extra)
+            let _ = server.drain<ipc.message.ControlRequest, ipc.message.ControlResponse>(err_response) { _ =>
+                Reply { response: ipc.message.ControlResponse.success() }
+            }?
+            assert server.connection_count() == 32
+            assert (try extra.receive_line()) is .Err(ipc.Error.ClosedOrTimedOut)
+        }
+
+        // 2. Max 256 queued writes: 1 partial large write + 255 queued tiny writes stay alive, 257th disconnects.
+        {
+            let server = Server.open(Config { path: path.clone() })?
+            defer Server.close(move server)
+
+            let stalled = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 1_000 })?
+            defer ipc.client.Client.close(move stalled)
+            stalled.send<i64>(1)?
+            let big = repeat_byte_str("x", 600_000)
+            let _ = server.drain<i64, str>(err_string) { _ =>
+                Reply { response: big.clone(), keep_open: true }
+            }?
+            assert server.subscriber_count() == 1
+            assert server.has_pending_writes()
+
+            for _ in 0..255 {
+                server.publish<str>("m")
+            }
+            assert server.subscriber_count() == 1
+
+            server.publish<str>("overflow")
+            assert server.subscriber_count() == 0
+        }
+    }
+}
+
+test "ControlSocket poll_fd wakes a readability-only outer loop for split requests and large writable replies" {
+    provide { std.sys.Host, ipc.Live, std.tasks.PoolTasks } {
+        let dir = make_socket_dir("loop")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let sock = ipc.service.ControlSocket.open(Config { path: path.clone() })?
+        defer ipc.service.ControlSocket.close(move sock)
+        let .Some(pfd) = ipc.service.ControlSocket.poll_fd(sock) else { assert false; return }
+
+        // Register `poll_fd` for READABILITY ONLY on an outer poller (mirroring `macos.loop.MainLoop.watch`).
+        let outer = std.sys.Poll.open()?
+        defer close_poller_quiet(mut outer)
+        let outer_tok = std.sys.Token { raw: 99 }
+        std.sys.Poll.register(mut outer, pfd, outer_tok, std.sys.Interest.of(.Readable))?
+        let outer_events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut outer, mut outer_events, .Some(0))? == 0
+
+        let payload = repeat_byte_str("z", 800_000)
+        let ch = std.sync.Channel.new<ipc.client.Client>(1)
+        defer close_client_channel(move ch)
+        {
+            let c = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone(), timeout_ms: 5_000 })?
+            push_client(ch, move c)
+        }
+
+        scope {
+            let client_task = fork {
+                let got_c = try ch.recv()
+                match move got_c {
+                    .Ok(c) => {
+                        let req = r#"{"command":"big_stop","arguments":[]}"#
+                        // Send split across a 40ms pause so the outer readability loop must wake on client bytes via poll_fd.
+                        let p1 = try c.send_raw(req[0..5])
+                        let resp = if p1.is_err() {
+                            Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "p1" })
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(40))
+                            let rest = std.bytes.Bytes.new()
+                            rest.push_str(req[5..req.len()])
+                            rest.push_byte('\n')
+                            let p2 = try c.send_raw(rest.view_of())
+                            if p2.is_err() {
+                                Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.WriteFailed { message: "p2" })
+                            } else {
+                                // Sleep briefly so server's 800 KiB reply blocks on WouldBlock before client drains it.
+                                std.sys.Clock.sleep(std.time.millis(40))
+                                try c.receive_response()
+                            }
+                        }
+                        ipc.client.Client.close(move c)
+                        resp
+                    }
+                    .Err(_) => Result<ipc.message.ControlResponse, ipc.Error>.Err(ipc.Error.ClosedOrTimedOut)
+                }
+            }
+
+            let saw_stopped = false
+            let loop_ok = true
+            let writable_wakeups: u64 = 0
+            for _ in 0..400 {
+                if saw_stopped { break }
+                let had_pending = ipc.service.ControlSocket.has_pending_writes(sock)
+                let wait_res = try std.sys.Poll.wait(mut outer, mut outer_events, .Some(3_000_000_000))
+                let ready = match wait_res {
+                    .Ok(n) => n
+                    .Err(_) => { loop_ok = false; break }
+                }
+                if ready == 0 { break }
+                if had_pending { writable_wakeups += 1 }
+                let poll_res = try ipc.service.ControlSocket.poll(sock, .Some(0))
+                let events = match poll_res {
+                    .Ok(evs) => evs
+                    .Err(_) => { loop_ok = false; break }
+                }
+                for sev in events {
+                    match sev {
+                        .Request { id, request } => {
+                            assert request.command == "big_stop"
+                            ipc.service.ControlSocket.reply(sock, id, Reply {
+                                response: ipc.message.ControlResponse.with_value(.Str { value: payload.clone() })
+                                after_flush: .Stop
+                            })
+                        }
+                        .Stopped => { saw_stopped = true }
+                        _ => {}
+                    }
+                }
+            }
+
+            let resp = std.tasks.Task.join_ok(move client_task)
+            assert loop_ok
+            assert saw_stopped
+            assert writable_wakeups > 0
+            assert !ipc.service.ControlSocket.is_running(sock)
+            assert resp == .Ok(ipc.message.ControlResponse.with_value(.Str { value: payload }))
+        }
+        assert std.sys.Poll.wait(mut outer, mut outer_events, .Some(0))? == 0
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "server watch hooks report accepted and closed client descriptors" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("watch")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+
+        let server = Server.open(Config { path: path.clone() })?
+        defer Server.close(move server)
+
+        let watched: Vec<i32> = []
+        let unwatched: Vec<i32> = []
+        let client = ipc.client.Client.connect_with(ipc.client.Options { path: path.clone() })?
+        defer ipc.client.Client.close(move client)
+        client.send_request(ipc.message.ControlRequest { command: "ping" })?
+
+        let step = server.drain_watching<ipc.message.ControlRequest, ipc.message.ControlResponse>(
+            { fd => watched.push(fd) },
+            { fd => unwatched.push(fd) },
+            err_response,
+            { _ => Reply { response: ipc.message.ControlResponse.success() } }
+        )?
+        assert step.handled == 1
+        assert watched.len() == 1
+        assert unwatched == watched
+        assert client.receive_response()?.ok
+    }
+}

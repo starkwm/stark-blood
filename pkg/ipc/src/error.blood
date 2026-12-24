@@ -1,0 +1,78 @@
+/// Errors and socket path validation shared by the client, server, and service layers.
+namespace ipc
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Empty path, interior NUL byte, or longer than `std.os.UNIX_PATH_MAX`.
+    InvalidPath { message: str }
+    /// Another instance already holds `<path>.lock`.
+    AlreadyRunning { service_name: str }
+    /// Refused to replace a non-socket entry or a socket owned by another user.
+    UnsafePath { path: str }
+    /// Failed to create, bind, chmod, or listen on the control socket.
+    BindFailed { path: str, message: str }
+    /// Failed to connect to the control socket.
+    ConnectFailed { service_name: str, message: str }
+    /// Socket write failed or timed out.
+    WriteFailed { message: str }
+    /// Connection closed or timed out before a complete line arrived.
+    ClosedOrTimedOut
+    /// Response line exceeded the 1 MiB limit.
+    ResponseTooLarge
+    /// Failed to decode a JSON payload.
+    DecodeFailed { message: str }
+    /// Invalid server configuration (such as a non-positive timeout).
+    InvalidConfig { message: str }
+    /// Underlying filesystem or readiness poll error.
+    Io { message: str }
+}
+
+/// Human-readable description of an IPC error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidPath { message } => message.clone()
+        .AlreadyRunning { service_name } => "Another $service_name instance owns the control socket."
+        .UnsafePath { .. } => "Refusing to replace a non-socket or another user's socket."
+        .BindFailed { message, .. } => message.clone()
+        .ConnectFailed { service_name, message } => "Cannot connect to $service_name: $message"
+        .WriteFailed { message } => message.clone()
+        .ClosedOrTimedOut => "Connection closed or timed out."
+        .ResponseTooLarge => "Response too large."
+        .DecodeFailed { message } => message.clone()
+        .InvalidConfig { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+/// Validates a Unix-domain socket path: non-empty, no interior NUL bytes, and within `std.os.UNIX_PATH_MAX`.
+pub fn validate_path(path: str) fails { Error } {
+    if path.is_empty() {
+        fail Error.InvalidPath { message: "Invalid socket path." }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            fail Error.InvalidPath { message: "Invalid socket path." }
+        }
+    }
+    if std.os.UNIX_PATH_MAX == 0 || path.len() > std.os.UNIX_PATH_MAX {
+        fail Error.InvalidPath { message: "Socket path is too long." }
+    }
+}
+
+/// Formats a `std.sys.IoError` kind for error messages.
+pub fn io_kind_message(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}

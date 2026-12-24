@@ -8,6 +8,7 @@
 - [Applications](apps.md): running applications and their changes.
 - [Testing](testing.md): the fake Mac.
 - [Configuration](configuration.md): JSONC normalization, `kqueue` file watching, and the fake watcher.
+- [Control IPC](ipc.md): Unix-domain control socket client, poll-driven server, wire messages, and fake bus.
 
 ## Layers
 
@@ -15,7 +16,9 @@ Provide `macos.Live` in `main` for every live macOS layer, or `macos.fake.Mac` i
 
 Provide `configuration.Live` in `main` beside `std.sys.Host` for the live file watcher, or `configuration.fake.Watcher` in a test. `configuration.jsonc` needs no layer.
 
-`macos.system` and `configuration.system` are there for the live layers to use. Do not call them directly.
+Provide `ipc.Live` in `main` beside `std.sys.Host` for the live control socket layer, or `ipc.fake.Bus` in a test. Functions that need `ipc.service.ControlSocket` work with either.
+
+`macos.system`, `configuration.system`, and `ipc.posix` are there for the live layers to use. Do not call them directly.
 
 ## Memory safety
 

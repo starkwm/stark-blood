@@ -1,0 +1,16 @@
+/// Unix-domain control socket client, poll-driven server, wire types, and test fake.
+Package {
+    name: "ipc"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "chmod",
+            "close",
+            "getuid",
+            "kevent",
+            "kqueue",
+            "lstat",
+        ]
+    }
+}

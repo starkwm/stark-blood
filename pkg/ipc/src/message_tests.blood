@@ -1,0 +1,57 @@
+/// Wire-format JSON compatibility tests matching Swift `StarkIPC`.
+namespace ipc.message
+
+test "ControlRequest encodes arguments and omits absent value for Swift compatibility" {
+    let req = ControlRequest { command: "hello" }
+    let encoded = std.json.encode<ControlRequest>(req)
+    assert encoded == r#"{"command":"hello","arguments":[]}"#
+    let decoded = std.json.decode<ControlRequest>(encoded)?
+    assert decoded == req
+}
+
+test "ControlRequest decodes Swift payloads with missing arguments, null value, and nested values" {
+    let minimal = std.json.decode<ControlRequest>(r#"{"command":"ping"}"#)?
+    assert minimal == ControlRequest { command: "ping", arguments: [], value: .None }
+
+    let with_null = std.json.decode<ControlRequest>(r#"{"command":"query","arguments":["a","b"],"value":null}"#)?
+    assert with_null == ControlRequest { command: "query", arguments: ["a", "b"], value: .None }
+
+    let rich = std.json.decode<ControlRequest>(r#"{"command":"set","arguments":["tag"],"value":{"name":"work","count":3,"active":true,"items":["x",null]}}"#)?
+    assert rich.command == "set"
+    assert rich.arguments == ["tag"]
+    let .Some(val) = rich.value else { assert false; return }
+    assert val.get("name")?.as_str() == .Some("work")
+    assert val.get("count")?.as_u64() == .Some(3)
+    assert val.get("active")?.as_bool() == .Some(true)
+    assert val.get("items")?.at(0)?.as_str() == .Some("x")
+    assert val.get("items")?.at(1)?.is_null()
+}
+
+test "ControlResponse encodes and decodes wire-compatible Swift JSON" {
+    let ok = ControlResponse.success()
+    assert std.json.encode<ControlResponse>(ok) == r#"{"ok":true}"#
+    assert std.json.decode<ControlResponse>(r#"{"ok":true}"#)? == ok
+    assert std.json.decode<ControlResponse>(r#"{"ok":true,"value":null,"error":null}"#)? == ok
+
+    let err = ControlResponse.failure("unknown command")
+    assert std.json.encode<ControlResponse>(err) == r#"{"ok":false,"error":"unknown command"}"#
+    assert std.json.decode<ControlResponse>(r#"{"ok":false,"error":"unknown command"}"#)? == err
+
+    let obj = std.json.object()
+    obj.push("workspace", .Str { value: "main" })
+    obj.push("focused", .Bool { value: true })
+    let with_val = ControlResponse.with_value(obj.finish())
+    let encoded = std.json.encode<ControlResponse>(with_val)
+    assert encoded == r#"{"ok":true,"value":{"workspace":"main","focused":true}}"#
+    assert std.json.decode<ControlResponse>(encoded)? == with_val
+}
+
+test "invalid JSON and missing required fields fail decoding" {
+    assert (try std.json.decode<ControlRequest>("{broken}")).is_err()
+    assert (try std.json.decode<ControlRequest>(r#"{"arguments":[]}"#)).is_err()
+    assert (try std.json.decode<ControlResponse>(r#"{"ok":"yes"}"#)).is_err()
+    // Missing `ok` must fail decoding (matching Swift `StarkIPC.ControlResponse`).
+    assert (try std.json.decode<ControlResponse>("{}")).is_err()
+    assert (try std.json.decode<ControlResponse>(r#"{"error":"failed"}"#)).is_err()
+    assert (try std.json.decode<ControlResponse>(r#"{"value":1}"#)).is_err()
+}

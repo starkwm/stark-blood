@@ -1,0 +1,4 @@
+namespace ipc
+
+/// Every live layer in this package. Provide it in `main` beside `std.sys.Host`.
+pub bundle Live = { ipc.posix.Posix, ipc.service.ControlSocket.Live }

@@ -1,0 +1,158 @@
+/// Control socket service abstraction for daemons, with a live Unix-socket layer and an in-memory fake.
+namespace ipc.service
+
+/// An open control socket. It must be closed with `ControlSocket.close(move socket)`.
+pub linear struct Socket {
+    priv id: u64
+}
+
+/// Control socket operations shared by live daemons (`ipc.Live`) and hermetic tests (`ipc.fake.Bus`).
+pub service ControlSocket {
+    /// Validates `config`, acquires the lock, and starts listening.
+    fn open(config: ipc.server.Config) -> Socket fails { ipc.Error }
+    /// Single pollable `kqueue` descriptor for `macos.loop.MainLoop.watch`, or `.None` when backed by a fake.
+    /// Becomes readable on accepts, client reads/EOF, and pending-write writability. Valid until `close`.
+    fn poll_fd(s: Socket) -> Option<i32>
+    /// Raw listener descriptor while running, or `.None` when stopped or backed by a fake.
+    fn listener_fd(s: Socket) -> Option<i32>
+    /// Nanoseconds until the next connection or write-stall deadline, for `MainLoop.after`.
+    fn next_deadline_ns(s: Socket) -> Option<u64>
+    /// Whether the socket is still accepting requests and publishing events.
+    fn is_running(s: Socket) -> bool
+    /// Whether any live connection has queued response bytes waiting to drain.
+    fn has_pending_writes(s: Socket) -> bool
+    /// Number of currently subscribed clients.
+    fn subscriber_count(s: Socket) -> u64
+    /// Polls for incoming requests, invalid payloads, subscriber disconnects, and flush/stop completions.
+    fn poll(s: Socket, timeout_ns: Option<u64>) -> Vec<ipc.server.Event> fails { ipc.Error }
+    /// Sends a reply to a request returned by `poll`.
+    fn reply(s: Socket, id: ipc.server.RequestId, reply: ipc.server.Reply<ipc.message.ControlResponse>)
+    /// Broadcasts a control response to every subscribed client.
+    fn publish(s: Socket, response: ipc.message.ControlResponse)
+    /// Stops listening and disconnects all clients without consuming the handle.
+    fn stop(s: Socket)
+    /// Stops (if still running) and consumes the socket handle.
+    fn close(move s: Socket)
+}
+
+priv linear struct LiveSlot {
+    id: u64
+    server: ipc.server.Server
+}
+
+priv linear struct LiveState {
+    next_id: u64
+    slots: Vec<LiveSlot>
+}
+
+priv fn find_slot(st: LiveState, id: u64) -> Option<u64> {
+    for i in 0..st.slots.len_linear() {
+        if st.slots[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_live_state(move shared: std.sync.Shared<std.sync.Mutex<LiveState>>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, ipc.posix.Posix } {
+    std.sync.Shared.release_mutex_with<LiveState>(move shared) { move st =>
+        let LiveState { next_id, slots } = move st
+        let _ = next_id
+        std.Vec.drain_with(move slots) { move slot =>
+            let LiveSlot { id, server } = move slot
+            let _ = id
+            ipc.server.Server.close(move server)
+        }
+    }
+}
+
+/// Live Unix-socket implementation of `ControlSocket`, wrapping `ipc.server.Server`.
+pub layer ControlSocket.Live: ControlSocket needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } {
+    let state: std.sync.Shared<std.sync.Mutex<LiveState>> = std.sync.Shared.new_mutex<LiveState>(LiveState {
+        next_id: 1
+        slots: Vec.new_linear<LiveSlot>()
+    })
+    defer close_live_state(move state)
+
+    fn open(config: ipc.server.Config) -> Socket fails { ipc.Error } {
+        let server = ipc.server.Server.open(config)?
+        let id = state.with_mutex { mut st =>
+            let id = st.next_id
+            st.next_id += 1
+            st.slots.push_linear(LiveSlot { id, server: move server })
+            id
+        }
+        new_socket(id)
+    }
+    fn poll_fd(s: Socket) -> Option<i32> {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.poll_fd() } else { .None }
+        }
+    }
+    fn listener_fd(s: Socket) -> Option<i32> {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.listener_fd() } else { .None }
+        }
+    }
+    fn next_deadline_ns(s: Socket) -> Option<u64> {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.next_deadline_ns() } else { .None }
+        }
+    }
+    fn is_running(s: Socket) -> bool {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.is_running() } else { false }
+        }
+    }
+    fn has_pending_writes(s: Socket) -> bool {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.has_pending_writes() } else { false }
+        }
+    }
+    fn subscriber_count(s: Socket) -> u64 {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.subscriber_count() } else { 0 }
+        }
+    }
+    fn poll(s: Socket, timeout_ns: Option<u64>) -> Vec<ipc.server.Event> fails { ipc.Error } {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.poll_events(timeout_ns)? } else { [] }
+        }
+    }
+    fn reply(s: Socket, id: ipc.server.RequestId, reply: ipc.server.Reply<ipc.message.ControlResponse>) {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.reply_event(id, reply) }
+        }
+    }
+    fn publish(s: Socket, response: ipc.message.ControlResponse) {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.publish<ipc.message.ControlResponse>(response) }
+        }
+    }
+    fn stop(s: Socket) {
+        state.with_mutex { mut st =>
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.stop() }
+        }
+    }
+    fn close(move s: Socket) {
+        let id = end_socket(move s)
+        state.with_mutex { mut st =>
+            if find_slot(st, id) is .Some(i) {
+                let removed = st.slots.try_remove(i)
+                match move removed {
+                    .Some(slot) => {
+                        let LiveSlot { id: _, server } = move slot
+                        ipc.server.Server.close(move server)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+// Only this package's layers make and unmake sockets.
+fn new_socket(id: u64) -> Socket { Socket { id } }
+
+fn end_socket(move s: Socket) -> u64 {
+    let Socket { id } = move s
+    id
+}
