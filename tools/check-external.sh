@@ -39,6 +39,8 @@ pub fn main() -> u8 {
         let _ = macos.ax.Accessibility.raise_window(0, 0)
         let _ = macos.apps.Apps.is_running(0)
         let _ = macos.apps.Apps.activate(0)
+        if !macos.lifecycle.Lifecycle.prohibit_activation() { return 1 }
+        if !macos.lifecycle.Lifecycle.prohibit_activation() { return 1 }
         0
     }
 }
