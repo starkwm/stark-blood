@@ -8,12 +8,14 @@ lint:
 
 test:
 	@$(BLOOD) test
+	@out=$$(mktemp -d) || exit 1; trap 'rm -rf "$$out"' EXIT; \
+	  $(CC) tools/test-wm-events.c -framework CoreFoundation -framework CoreGraphics -o "$$out/events" && "$$out/events"
 
 example:
 	@$(BLOOD) build listen.main -o listen
 	@$(BLOOD) build debounce.main -o debounce
 
-# Builds the listen example outside this workspace, against the last commit.
+# Checks external consumers outside this workspace, against the last commit.
 external:
 	@BLOOD=$(BLOOD) sh tools/check-external.sh
 

@@ -1,0 +1,66 @@
+namespace skylight_wm
+
+@derive(Copy, Eq, Show)
+pub enum Error { Query, Subscription, Registration, Surface, Transaction }
+
+@derive(Copy, Eq, Show)
+pub struct Owner { pub connection: i32, pub pid: i32 }
+
+@derive(Eq, Show)
+pub struct Window {
+    pub id: u32
+    pub owner: Owner
+    pub frame: macos.Rect
+    pub parent: u32 = 0
+    pub tags: u64 = 0
+    pub attributes: u64 = 0
+    pub level: i32 = 0
+    pub sublevel: i32 = 0
+    pub ordered: bool = true
+    pub radius: f64 = 9.0
+}
+
+pub service Windows {
+    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<Window> fails { Error }
+    fn snapshot(id: u32) -> Option<Window> fails { Error }
+    fn bounds(id: u32) -> Option<macos.Rect>
+    fn owner(id: u32) -> Option<Owner>
+    fn exists(id: u32) -> bool
+    fn subscribe(ids: Vec<u32>) fails { Error }
+}
+
+pub linear struct Surface { priv value: u32 }
+
+pub fn Surface.id(s: Surface) -> u32 { s.value }
+
+fn surface(id: u32) -> Surface { Surface { value: id } }
+fn consume(move s: Surface) -> u32 {
+    let Surface { value } = move s
+    value
+}
+
+@derive(Copy, Eq, Show)
+pub enum Order { Below, Out, Above }
+
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Move(u32, macos.Point)
+    SetLevel(u32, i32)
+    SetSublevel(u32, i32)
+    OrderWindow(u32, Order, u32)
+}
+
+pub service Surfaces {
+    fn create(size: macos.Size) -> Surface fails { Error }
+    fn shape(s: Surface, frame: macos.Rect) fails { Error }
+    fn resolution(s: Surface, scale: f64)
+    fn opacity(s: Surface, opaque: bool)
+    fn tags(s: Surface, set: u64, clear: u64)
+    fn shadow(s: Surface, density: f64) fails { Error }
+    fn add_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { Error }
+    fn remove_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { Error }
+    fn context(s: Surface) -> macos.graphics.Context fails { macos.graphics.Error }
+    fn flush(s: Surface)
+    fn release(move s: Surface)
+    fn commit(changes: Vec<Change>) fails { Error }
+}

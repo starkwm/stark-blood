@@ -1,0 +1,16 @@
+Package {
+    name: "skylight_wm"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "skylight", allow_ffi: true },
+        Dep { name: "macos", allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["stark_wm_*"]
+        macos: Link {
+            c_sources: ["src/skylight_wm_shim.c"]
+            frameworks: ["CoreFoundation", "CoreGraphics"]
+        }
+    }
+}

@@ -1,0 +1,40 @@
+namespace skylight_wm
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Refresh, Created, Changed, Moved, Resized, Hidden, RemovedFromSpace, Closed, Focus, Spaces, MissionControl }
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct WindowEvent { pub code: u32, pub window_id: u32 = 0 }
+
+pub fn WindowEvent.kind(e: WindowEvent) -> Kind {
+    match e.code {
+        0 => .Refresh
+        804 => .Closed
+        806 => .Moved
+        807 => .Resized
+        816 => .Hidden
+        1325 => .Created
+        1326 => .RemovedFromSpace
+        723 | 1322 | 1508 => .Focus
+        1204 => .MissionControl
+        1401 => .Spaces
+        _ => .Changed
+    }
+}
+
+pub fn WindowEvent.decode(code: u32, bytes: [u8]) -> Option<WindowEvent> {
+    if code == 1204 || code == 1401 || code == 1508 { return .Some(WindowEvent { code }) }
+    let offset: u64 = if code == 1325 || code == 1326 { 8 } else { 0 }
+    if bytes.len() < offset + 4 { return .None }
+    let id = bytes[offset].to_u32() | (bytes[offset + 1].to_u32() << 8)
+        | (bytes[offset + 2].to_u32() << 16) | (bytes[offset + 3].to_u32() << 24)
+    if id == 0 { return .None }
+    .Some(WindowEvent { code, window_id: id })
+}
+
+pub service Events {
+    fn start() fails { Error }
+    fn poll_fd() -> i32
+    fn drain_events() -> Vec<WindowEvent>
+    fn stop()
+}

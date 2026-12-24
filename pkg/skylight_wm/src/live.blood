@@ -1,0 +1,154 @@
+namespace skylight_wm
+
+@repr(C)
+struct Row {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    tags: u64 = 0
+    attributes: u64 = 0
+    radius: f64 = 0.0
+    id: u32 = 0
+    parent: u32 = 0
+    owner: i32 = 0
+    pid: i32 = 0
+    level: i32 = 0
+    sublevel: i32 = 0
+    ordered: i32 = 0
+}
+
+extern service Sys {
+    fn query(id: u32, spaces: [u64]) -> u64 = "stark_wm_query"
+    fn next(iter: u64, mut row: Row) -> i32 = "stark_wm_next"
+    fn end(iter: u64) = "stark_wm_end"
+    fn bounds(id: u32, mut r: macos.system.CRect) -> i32 = "stark_wm_bounds"
+    fn owner(id: u32, mut connection: i32) -> i32 = "stark_wm_owner"
+    fn pid(connection: i32, mut pid: i32) -> i32 = "stark_wm_pid"
+    fn subscribe(ids: [u32]) -> i32 = "stark_wm_subscribe"
+    fn start() -> i32 = "stark_wm_start"
+    fn fd() -> i32 = "stark_wm_fd"
+    fn read(mut event: WindowEvent) -> i32 = "stark_wm_read"
+    fn stop() = "stark_wm_stop"
+    fn create(w: f64, h: f64) -> u32 = "stark_wm_create"
+    fn shape(id: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "stark_wm_shape"
+    fn resolution(id: u32, scale: f64) = "stark_wm_resolution"
+    fn opacity(id: u32, opaque: i32) = "stark_wm_opacity"
+    fn tags(id: u32, set: u64, clear: u64) = "stark_wm_tags"
+    fn shadow(id: u32, density: f64) -> i32 = "stark_wm_shadow"
+    fn spaces(id: u32, spaces: [u64], add: i32) -> i32 = "stark_wm_spaces"
+    fn context(id: u32) -> u64 = "stark_wm_context"
+    fn flush(id: u32) = "stark_wm_flush"
+    fn release(id: u32) = "stark_wm_release"
+    fn transaction() -> u64 = "stark_wm_transaction"
+    fn move_window(t: u64, id: u32, x: f64, y: f64) = "stark_wm_move"
+    fn level(t: u64, id: u32, level: i32) = "stark_wm_level"
+    fn sublevel(t: u64, id: u32, level: i32) = "stark_wm_sublevel"
+    fn order(t: u64, id: u32, order: i32, relative: u32) = "stark_wm_order"
+    fn commit(t: u64) = "stark_wm_commit"
+}
+
+priv fn query(id: u32, spaces: Vec<u64>) -> Vec<Window> needs { Sys } fails { Error } {
+    let iter = Sys.query(id, spaces)
+    if iter == 0 { fail .Query }
+    defer Sys.end(iter)
+    let result: Vec<Window> = []
+    let r = Row {}
+    while Sys.next(iter, mut r) != 0 {
+        result.push(Window {
+            id: r.id, parent: r.parent, tags: r.tags, attributes: r.attributes
+            owner: Owner { connection: r.owner, pid: r.pid }
+            frame: macos.Rect { x: r.x, y: r.y, width: r.width, height: r.height }
+            level: r.level, sublevel: r.sublevel, ordered: r.ordered != 0, radius: r.radius
+        })
+    }
+    result
+}
+
+fn initial_frame(size: macos.Size) -> macos.Rect {
+    macos.Rect { x: -10000.0, y: -10000.0, width: size.width, height: size.height }
+}
+
+priv layer Server: Windows, Events, Surfaces needs { Sys } {
+    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<Window> fails { Error } {
+        if spaces.len() == 0 { return [] }
+        query(0, [s.value for s in spaces])?
+    }
+    fn snapshot(id: u32) -> Option<Window> fails { Error } {
+        if id == 0 { return .None }
+        query(id, [])?.get_cloned(0)
+    }
+    fn bounds(id: u32) -> Option<macos.Rect> {
+        let r = macos.system.CRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        if Sys.bounds(id, mut r) == 0 { return .None }
+        .Some(macos.Rect { x: r.x, y: r.y, width: r.width, height: r.height })
+    }
+    fn owner(id: u32) -> Option<Owner> {
+        let connection: i32 = 0
+        let pid: i32 = 0
+        if Sys.owner(id, mut connection) == 0 || Sys.pid(connection, mut pid) == 0 { return .None }
+        .Some(Owner { connection, pid })
+    }
+    fn exists(id: u32) -> bool {
+        let connection: i32 = 0
+        Sys.owner(id, mut connection) != 0
+    }
+    fn subscribe(ids: Vec<u32>) fails { Error } {
+        if Sys.subscribe(ids) == 0 { fail .Subscription }
+    }
+    fn start() fails { Error } { if Sys.start() == 0 { fail .Registration } }
+    fn poll_fd() -> i32 { Sys.fd() }
+    fn drain_events() -> Vec<WindowEvent> {
+        let result: Vec<WindowEvent> = []
+        let e = WindowEvent { code: 0 }
+        while Sys.read(mut e) != 0 { result.push(e) }
+        result
+    }
+    fn stop() { Sys.stop() }
+    fn create(size: macos.Size) -> Surface fails { Error } {
+        if !initial_frame(size).is_valid() { fail .Surface }
+        let id = Sys.create(size.width, size.height)
+        if id == 0 { fail .Surface }
+        surface(id)
+    }
+    fn shape(s: Surface, frame: macos.Rect) fails { Error } {
+        if !frame.is_valid() || Sys.shape(s.id(), frame.x, frame.y, frame.width, frame.height) == 0 { fail .Surface }
+    }
+    fn resolution(s: Surface, scale: f64) { Sys.resolution(s.id(), scale) }
+    fn opacity(s: Surface, opaque: bool) { Sys.opacity(s.id(), if opaque { 1 } else { 0 }) }
+    fn tags(s: Surface, set: u64, clear: u64) { Sys.tags(s.id(), set, clear) }
+    fn shadow(s: Surface, density: f64) fails { Error } {
+        if Sys.shadow(s.id(), density) == 0 { fail .Surface }
+    }
+    fn add_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { Error } {
+        let ids: Vec<u64> = [v.value for v in spaces]
+        if spaces.len() > 0 && Sys.spaces(s.id(), ids, 1) == 0 { fail .Surface }
+    }
+    fn remove_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { Error } {
+        let ids: Vec<u64> = [v.value for v in spaces]
+        if spaces.len() > 0 && Sys.spaces(s.id(), ids, 0) == 0 { fail .Surface }
+    }
+    fn context(s: Surface) -> macos.graphics.Context fails { macos.graphics.Error } {
+        macos.graphics.adopt(Sys.context(s.id()))?
+    }
+    fn flush(s: Surface) { Sys.flush(s.id()) }
+    fn release(move s: Surface) { Sys.release(consume(move s)) }
+    fn commit(changes: Vec<Change>) fails { Error } {
+        let t = Sys.transaction()
+        if t == 0 { fail .Transaction }
+        for change in changes {
+            match change {
+                .Move(id, p) => Sys.move_window(t, id, p.x, p.y)
+                .SetLevel(id, level) => Sys.level(t, id, level)
+                .SetSublevel(id, level) => Sys.sublevel(t, id, level)
+                .OrderWindow(id, order, relative) => {
+                    let mode: i32 = match order { .Below => -1, .Out => 0, .Above => 1 }
+                    Sys.order(t, id, mode, relative)
+                }
+            }
+        }
+        Sys.commit(t)
+    }
+}
+
+pub bundle Live = { Sys, Server }
