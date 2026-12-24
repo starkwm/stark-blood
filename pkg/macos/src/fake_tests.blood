@@ -211,6 +211,14 @@ test "window_list preserves z-order and filters on-screen and desktop entries" {
         assert macos.windows.Windows.window_list(true, true) == .Some([
             macos.windows.WindowInfo { id: 10, pid: 100, layer: 3 }
         ])
+
+        Control.set_window_list_available(false)
+        assert macos.windows.Windows.window_list(false, false) is .None
+        assert macos.windows.Windows.window_list(true, true) is .None
+        Control.set_window_list_available(true)
+        assert macos.windows.Windows.window_list(true, true) == .Some([
+            macos.windows.WindowInfo { id: 10, pid: 100, layer: 3 }
+        ])
     }
 }
 

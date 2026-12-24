@@ -97,8 +97,8 @@ priv fn is_position_settable(element: u64) -> bool needs { macos.system.Mac } {
     macos.system.Mac.ax_is_settable(element, attr, mut settable) == 0 && settable != 0
 }
 
-priv fn read_focused_window() -> Option<u32> needs { macos.system.Mac } {
-    if !has_window_lookup() { return .None }
+priv fn read_focused_window(lookup_available: bool) -> Option<u32> needs { macos.system.Mac } {
+    if !lookup_available { return .None }
     let pool = macos.system.Mac.pool_push()
     defer macos.system.Mac.pool_pop(pool)
     let workspace = macos.system.Mac.send(macos.system.Mac.class(c"NSWorkspace"), macos.system.Mac.selector(c"sharedWorkspace"))
@@ -122,8 +122,8 @@ priv fn read_focused_window() -> Option<u32> needs { macos.system.Mac } {
     ax_window_id(value)
 }
 
-priv fn read_app_windows(pid: i32) -> Vec<Window> needs { macos.system.Mac } {
-    if !has_window_lookup() || pid <= 0 { return [] }
+priv fn read_app_windows(lookup_available: bool, pid: i32) -> Vec<Window> needs { macos.system.Mac } {
+    if !lookup_available || pid <= 0 { return [] }
     let app = macos.system.Mac.ax_app(pid)
     if app == 0 { return [] }
     defer macos.system.Mac.release(app)
@@ -158,8 +158,8 @@ priv fn read_app_windows(pid: i32) -> Vec<Window> needs { macos.system.Mac } {
 }
 
 /// Returns a retained `AXUIElementRef` for window `target_id` of `pid`, or 0. Caller releases.
-priv fn find_window(pid: i32, target_id: u32) -> u64 needs { macos.system.Mac } {
-    if !has_window_lookup() || pid <= 0 || target_id == 0 { return 0 }
+priv fn find_window(lookup_available: bool, pid: i32, target_id: u32) -> u64 needs { macos.system.Mac } {
+    if !lookup_available || pid <= 0 || target_id == 0 { return 0 }
     let app = macos.system.Mac.ax_app(pid)
     if app == 0 { return 0 }
     defer macos.system.Mac.release(app)
@@ -187,16 +187,16 @@ priv fn find_window(pid: i32, target_id: u32) -> u64 needs { macos.system.Mac } 
     0
 }
 
-priv fn read_window_frame(pid: i32, id: u32) -> Option<macos.Rect> needs { macos.system.Mac } {
-    let win = find_window(pid, id)
+priv fn read_window_frame(lookup_available: bool, pid: i32, id: u32) -> Option<macos.Rect> needs { macos.system.Mac } {
+    let win = find_window(lookup_available, pid, id)
     if win == 0 { return .None }
     defer macos.system.Mac.release(win)
     read_frame(win)
 }
 
-priv fn set_window_position(pid: i32, id: u32, point: macos.Point) -> bool needs { macos.system.Mac } {
+priv fn set_window_position(lookup_available: bool, pid: i32, id: u32, point: macos.Point) -> bool needs { macos.system.Mac } {
     if !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) { return false }
-    let win = find_window(pid, id)
+    let win = find_window(lookup_available, pid, id)
     if win == 0 { return false }
     defer macos.system.Mac.release(win)
     let value = macos.system.Mac.ax_value_create_point(AX_VALUE_CGPOINT, macos.system.CPoint { x: point.x, y: point.y })
@@ -208,8 +208,8 @@ priv fn set_window_position(pid: i32, id: u32, point: macos.Point) -> bool needs
     macos.system.Mac.ax_set_attribute(win, attr, value) == 0
 }
 
-priv fn perform_raise(pid: i32, id: u32) -> bool needs { macos.system.Mac } {
-    let win = find_window(pid, id)
+priv fn perform_raise(lookup_available: bool, pid: i32, id: u32) -> bool needs { macos.system.Mac } {
+    let win = find_window(lookup_available, pid, id)
     if win == 0 { return false }
     defer macos.system.Mac.release(win)
     let action = macos.system.cf_string("AXRaise")
@@ -220,9 +220,9 @@ priv fn perform_raise(pid: i32, id: u32) -> bool needs { macos.system.Mac } {
 
 pub layer Accessibility.Live: Accessibility needs { macos.system.Mac } {
     fn is_trusted(prompt: bool) -> bool { check_trusted(prompt) }
-    fn focused_window_id() -> Option<u32> { read_focused_window() }
-    fn app_windows(pid: i32) -> Vec<Window> { read_app_windows(pid) }
-    fn window_frame(pid: i32, id: u32) -> Option<macos.Rect> { read_window_frame(pid, id) }
-    fn move_window(pid: i32, id: u32, point: macos.Point) -> bool { set_window_position(pid, id, point) }
-    fn raise_window(pid: i32, id: u32) -> bool { perform_raise(pid, id) }
+    fn focused_window_id() -> Option<u32> { read_focused_window(has_window_lookup()) }
+    fn app_windows(pid: i32) -> Vec<Window> { read_app_windows(has_window_lookup(), pid) }
+    fn window_frame(pid: i32, id: u32) -> Option<macos.Rect> { read_window_frame(has_window_lookup(), pid, id) }
+    fn move_window(pid: i32, id: u32, point: macos.Point) -> bool { set_window_position(has_window_lookup(), pid, id, point) }
+    fn raise_window(pid: i32, id: u32) -> bool { perform_raise(has_window_lookup(), pid, id) }
 }

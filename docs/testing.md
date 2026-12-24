@@ -18,6 +18,7 @@ Use `macos.fake.Control` to make things happen and inspect recorded actions:
 | `interrupt()` | Acts as if macOS had turned the event tap off. |
 | `set_displays(frames)` | Replaces active displays with `frames` (ids `1, 2, ...`, scale `1.0`). |
 | `set_display_scale(display_id, scale)` | Sets the backing scale factor for a display. |
+| `set_window_list_available(available)` | Controls whether `Windows.window_list` returns `.Some(...)` (default) or `.None`. |
 | `set_window(spec)` | Adds a fake `WindowSpec`, or updates an existing window with the same `id` in place. |
 | `remove_window(id)` | Removes a fake window and clears focus if it was focused. |
 | `set_focused_window(id)` | Sets the window id returned by `Accessibility.focused_window_id()`. |

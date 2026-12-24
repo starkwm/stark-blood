@@ -46,6 +46,8 @@ pub service Control {
     fn set_displays(frames: Vec<macos.Rect>)
     /// Sets the backing scale factor for `display_id`, if present.
     fn set_display_scale(display_id: u32, scale: f64)
+    /// Sets whether `Windows.window_list` succeeds (`.Some`) or fails (`.None`). Starts as `true`.
+    fn set_window_list_available(available: bool)
     /// Adds a fake window or updates the existing window with the same `id` in place.
     fn set_window(window: WindowSpec)
     /// Removes the fake window with `id` and clears focus if it was focused.
@@ -83,6 +85,7 @@ priv struct State {
     layout: macos.keyboard.Layout = us_layout()
     displays: Vec<FakeDisplay> = []
     windows: Vec<WindowSpec> = []
+    window_list_available: bool = true
     focused_window: Option<u32> = .None
     moves: Vec<WindowMove> = []
     raises: Vec<WindowRaise> = []
@@ -246,6 +249,7 @@ priv fn remove_window_in(mut s: State, id: u32) {
 }
 
 priv fn window_list_in(s: State, on_screen_only: bool, exclude_desktop: bool) -> Option<Vec<macos.windows.WindowInfo>> {
+    if !s.window_list_available { return .None }
     let result: Vec<macos.windows.WindowInfo> = []
     for w in s.windows {
         if on_screen_only && !w.is_on_screen { continue }
@@ -426,6 +430,7 @@ priv layer MacCore:
     fn advance(ns: u64) { state.with_mutex { mut s => advance_in(mut s, ns) } }
     fn set_displays(frames: Vec<macos.Rect>) { state.with_mutex { mut s => set_displays_in(mut s, frames) } }
     fn set_display_scale(display_id: u32, scale: f64) { state.with_mutex { mut s => set_display_scale_in(mut s, display_id, scale) } }
+    fn set_window_list_available(available: bool) { state.with_mutex { mut s => s.window_list_available = available } }
     fn set_window(window: WindowSpec) { state.with_mutex { mut s => set_window_in(mut s, window) } }
     fn remove_window(id: u32) { state.with_mutex { mut s => remove_window_in(mut s, id) } }
     fn set_focused_window(id: Option<u32>) { state.with_mutex { mut s => s.focused_window = id } }

@@ -19,6 +19,70 @@ cp "$root/examples/listen/src/main.blood" main.blood
 "$blood" build listen.main -o listen
 
 cd "$work"
+"$blood" new macos_windows_check
+cd macos_windows_check
+cat > main.blood <<'EOF'
+namespace macos_windows_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, macos.Live } {
+        // Exercise display_for_rect first in a fresh process to catch uninitialized CoreGraphics state.
+        let _ = macos.displays.Displays.display_for_rect(macos.Rect { x: 1.0, y: 1.0, width: 10.0, height: 10.0 })
+        let _ = macos.displays.Displays.screen_frames()
+        let _ = macos.displays.Displays.backing_scale(0)
+        let _ = macos.windows.Windows.window_list(true, true)
+        let _ = macos.ax.Accessibility.is_trusted(false)
+        let _ = macos.ax.Accessibility.focused_window_id()
+        let _ = macos.ax.Accessibility.app_windows(0)
+        let _ = macos.ax.Accessibility.window_frame(0, 0)
+        let _ = macos.ax.Accessibility.move_window(0, 0, macos.Point { x: 0.0, y: 0.0 })
+        let _ = macos.ax.Accessibility.raise_window(0, 0)
+        let _ = macos.apps.Apps.is_running(0)
+        let _ = macos.apps.Apps.activate(0)
+        0
+    }
+}
+
+test "fake mac displays, windows, ax, and apps work across package boundary" {
+    provide { macos.fake.Mac } {
+        let screen = macos.Rect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+        let frame = macos.Rect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 }
+        macos.fake.Control.set_displays([screen])
+        macos.fake.Control.set_display_scale(1, 2.0)
+        macos.fake.Control.activate(macos.apps.App { pid: 42, name: "Finder" })
+        macos.fake.Control.set_window(macos.fake.WindowSpec { id: 7, pid: 42, frame })
+        macos.fake.Control.set_focused_window(.Some(7))
+
+        assert macos.displays.Displays.display_for_rect(frame) == .Some(1)
+        assert macos.displays.Displays.backing_scale(1) == 2.0
+        assert macos.windows.Windows.window_list(true, true) == .Some([macos.windows.WindowInfo { id: 7, pid: 42, layer: 0 }])
+        macos.fake.Control.set_window_list_available(false)
+        assert macos.windows.Windows.window_list(true, true) is .None
+        macos.fake.Control.set_window_list_available(true)
+
+        assert macos.ax.Accessibility.focused_window_id() == .Some(7)
+        assert macos.ax.Accessibility.move_window(42, 7, macos.Point { x: 10.0, y: 20.0 })
+        assert macos.ax.Accessibility.raise_window(42, 7)
+        assert macos.apps.Apps.is_running(42)
+        assert macos.apps.Apps.activate(42)
+        assert macos.fake.Control.activations() == [42]
+    }
+}
+EOF
+"$blood" pkg add "file://$root" --name=macos --path=pkg/macos --rev="$rev" \
+  --allow-ffi --allow-callback stark_macos_app_changed --allow-callback stark_macos_layout_changed --allow-callback stark_macos_ready --allow-callback stark_macos_tap
+"$blood" pkg lock
+"$blood" check
+"$blood" test
+"$blood" build macos_windows_check.main -o macos_windows_check
+./macos_windows_check
+undefs=$(nm -u macos_windows_check)
+if printf '%s\n' "$undefs" | grep -q _AXUIElementGetWindow; then
+    echo "unexpected direct link to _AXUIElementGetWindow" >&2
+    exit 1
+fi
+
+cd "$work"
 "$blood" new config_check
 cd config_check
 cat > main.blood <<'EOF'
