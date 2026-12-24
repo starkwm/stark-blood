@@ -1,4 +1,7 @@
-namespace skylight_wm
+/// Runtime-loaded SkyLight window management behind the live layer.
+///
+/// This loads its own symbols, so a missing one here never breaks `skylight.spaces`.
+namespace skylight.server
 
 @repr(C)
 struct Row {
@@ -18,7 +21,7 @@ struct Row {
     ordered: i32 = 0
 }
 
-extern service Sys {
+pub extern service Sys {
     fn query(id: u32, spaces: [u64]) -> u64 = "stark_wm_query"
     fn next(iter: u64, mut row: Row) -> i32 = "stark_wm_next"
     fn end(iter: u64) = "stark_wm_end"
@@ -28,7 +31,7 @@ extern service Sys {
     fn subscribe(ids: [u32]) -> i32 = "stark_wm_subscribe"
     fn start() -> i32 = "stark_wm_start"
     fn fd() -> i32 = "stark_wm_fd"
-    fn read(mut event: WindowEvent) -> i32 = "stark_wm_read"
+    fn read(mut event: skylight.events.WindowEvent) -> i32 = "stark_wm_read"
     fn stop() = "stark_wm_stop"
     fn create(w: f64, h: f64) -> u32 = "stark_wm_create"
     fn shape(id: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "stark_wm_shape"
@@ -48,16 +51,16 @@ extern service Sys {
     fn commit(t: u64) = "stark_wm_commit"
 }
 
-priv fn query(id: u32, spaces: Vec<u64>) -> Vec<Window> needs { Sys } fails { Error } {
+priv fn query(id: u32, spaces: Vec<u64>) -> Vec<skylight.windows.Window> needs { Sys } fails { skylight.windows.Error } {
     let iter = Sys.query(id, spaces)
     if iter == 0 { fail .Query }
     defer Sys.end(iter)
-    let result: Vec<Window> = []
+    let result: Vec<skylight.windows.Window> = []
     let r = Row {}
     while Sys.next(iter, mut r) != 0 {
-        result.push(Window {
+        result.push(skylight.windows.Window {
             id: r.id, parent: r.parent, tags: r.tags, attributes: r.attributes
-            owner: Owner { connection: r.owner, pid: r.pid }
+            owner: skylight.windows.Owner { connection: r.owner, pid: r.pid }
             frame: macos.Rect { x: r.x, y: r.y, width: r.width, height: r.height }
             level: r.level, sublevel: r.sublevel, ordered: r.ordered != 0, radius: r.radius
         })
@@ -65,16 +68,12 @@ priv fn query(id: u32, spaces: Vec<u64>) -> Vec<Window> needs { Sys } fails { Er
     result
 }
 
-fn initial_frame(size: macos.Size) -> macos.Rect {
-    macos.Rect { x: -10000.0, y: -10000.0, width: size.width, height: size.height }
-}
-
-priv layer Server: Windows, Events, Surfaces needs { Sys } {
-    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<Window> fails { Error } {
+pub layer Server: skylight.windows.Windows, skylight.events.Events, skylight.surfaces.Surfaces needs { Sys } {
+    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<skylight.windows.Window> fails { skylight.windows.Error } {
         if spaces.len() == 0 { return [] }
         query(0, [s.value for s in spaces])?
     }
-    fn snapshot(id: u32) -> Option<Window> fails { Error } {
+    fn snapshot(id: u32) -> Option<skylight.windows.Window> fails { skylight.windows.Error } {
         if id == 0 { return .None }
         query(id, [])?.get_cloned(0)
     }
@@ -83,57 +82,57 @@ priv layer Server: Windows, Events, Surfaces needs { Sys } {
         if Sys.bounds(id, mut r) == 0 { return .None }
         .Some(macos.Rect { x: r.x, y: r.y, width: r.width, height: r.height })
     }
-    fn owner(id: u32) -> Option<Owner> {
+    fn owner(id: u32) -> Option<skylight.windows.Owner> {
         let connection: i32 = 0
         let pid: i32 = 0
         if Sys.owner(id, mut connection) == 0 || Sys.pid(connection, mut pid) == 0 { return .None }
-        .Some(Owner { connection, pid })
+        .Some(skylight.windows.Owner { connection, pid })
     }
     fn exists(id: u32) -> bool {
         let connection: i32 = 0
         Sys.owner(id, mut connection) != 0
     }
-    fn subscribe(ids: Vec<u32>) fails { Error } {
+    fn subscribe(ids: Vec<u32>) fails { skylight.windows.Error } {
         if Sys.subscribe(ids) == 0 { fail .Subscription }
     }
-    fn start() fails { Error } { if Sys.start() == 0 { fail .Registration } }
+    fn start() fails { skylight.windows.Error } { if Sys.start() == 0 { fail .Registration } }
     fn poll_fd() -> i32 { Sys.fd() }
-    fn drain_events() -> Vec<WindowEvent> {
-        let result: Vec<WindowEvent> = []
-        let e = WindowEvent { code: 0 }
+    fn drain_events() -> Vec<skylight.events.WindowEvent> {
+        let result: Vec<skylight.events.WindowEvent> = []
+        let e = skylight.events.WindowEvent { code: 0 }
         while Sys.read(mut e) != 0 { result.push(e) }
         result
     }
     fn stop() { Sys.stop() }
-    fn create(size: macos.Size) -> Surface fails { Error } {
-        if !initial_frame(size).is_valid() { fail .Surface }
+    fn create(size: macos.Size) -> skylight.surfaces.Surface fails { skylight.windows.Error } {
+        if !skylight.surfaces.initial_frame(size).is_valid() { fail .Surface }
         let id = Sys.create(size.width, size.height)
         if id == 0 { fail .Surface }
-        surface(id)
+        skylight.surfaces.surface(id)
     }
-    fn shape(s: Surface, frame: macos.Rect) fails { Error } {
+    fn shape(s: skylight.surfaces.Surface, frame: macos.Rect) fails { skylight.windows.Error } {
         if !frame.is_valid() || Sys.shape(s.id(), frame.x, frame.y, frame.width, frame.height) == 0 { fail .Surface }
     }
-    fn resolution(s: Surface, scale: f64) { Sys.resolution(s.id(), scale) }
-    fn opacity(s: Surface, opaque: bool) { Sys.opacity(s.id(), if opaque { 1 } else { 0 }) }
-    fn tags(s: Surface, set: u64, clear: u64) { Sys.tags(s.id(), set, clear) }
-    fn shadow(s: Surface, density: f64) fails { Error } {
+    fn resolution(s: skylight.surfaces.Surface, scale: f64) { Sys.resolution(s.id(), scale) }
+    fn opacity(s: skylight.surfaces.Surface, opaque: bool) { Sys.opacity(s.id(), if opaque { 1 } else { 0 }) }
+    fn tags(s: skylight.surfaces.Surface, set: u64, clear: u64) { Sys.tags(s.id(), set, clear) }
+    fn shadow(s: skylight.surfaces.Surface, density: f64) fails { skylight.windows.Error } {
         if Sys.shadow(s.id(), density) == 0 { fail .Surface }
     }
-    fn add_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { Error } {
+    fn add_spaces(s: skylight.surfaces.Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight.windows.Error } {
         let ids: Vec<u64> = [v.value for v in spaces]
         if spaces.len() > 0 && Sys.spaces(s.id(), ids, 1) == 0 { fail .Surface }
     }
-    fn remove_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { Error } {
+    fn remove_spaces(s: skylight.surfaces.Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight.windows.Error } {
         let ids: Vec<u64> = [v.value for v in spaces]
         if spaces.len() > 0 && Sys.spaces(s.id(), ids, 0) == 0 { fail .Surface }
     }
-    fn context(s: Surface) -> macos.graphics.Context fails { macos.graphics.Error } {
+    fn context(s: skylight.surfaces.Surface) -> macos.graphics.Context fails { macos.graphics.Error } {
         macos.graphics.adopt(Sys.context(s.id()))?
     }
-    fn flush(s: Surface) { Sys.flush(s.id()) }
-    fn release(move s: Surface) { Sys.release(consume(move s)) }
-    fn commit(changes: Vec<Change>) fails { Error } {
+    fn flush(s: skylight.surfaces.Surface) { Sys.flush(s.id()) }
+    fn release(move s: skylight.surfaces.Surface) { Sys.release(skylight.surfaces.consume(move s)) }
+    fn commit(changes: Vec<skylight.surfaces.Change>) fails { skylight.windows.Error } {
         let t = Sys.transaction()
         if t == 0 { fail .Transaction }
         for change in changes {
@@ -150,5 +149,3 @@ priv layer Server: Windows, Events, Surfaces needs { Sys } {
         Sys.commit(t)
     }
 }
-
-pub bundle Live = { Sys, Server }

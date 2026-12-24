@@ -1,4 +1,4 @@
-namespace skylight_wm
+namespace skylight.events
 
 test "decode unaligned IDs, truncated payloads, zero IDs and global events" {
     let cases: Vec<(u32, Kind)> = [(804, .Closed), (806, .Moved), (807, .Resized), (808, .Changed),

@@ -1,54 +1,55 @@
-namespace skylight_wm.fake
+/// In-memory window management for tests without a macOS desktop.
+namespace skylight.fake
 
 @derive(Eq, Show)
 pub struct Record {
-    pub window: skylight_wm.Window
+    pub window: skylight.windows.Window
     pub spaces: Vec<skylight.types.SpaceId> = []
     pub scale: f64 = 1.0
     pub opaque: bool = true
     pub shadow: f64 = 1.0
-    pub order: skylight_wm.Order = .Out
+    pub order: skylight.surfaces.Order = .Out
     pub relative: u32 = 0
     pub contexts: u64 = 0
     pub flushes: u64 = 0
 }
 
-pub service Control {
-    fn set_window(window: skylight_wm.Window, spaces: Vec<skylight.types.SpaceId>)
+pub service WindowControl {
+    fn set_window(window: skylight.windows.Window, spaces: Vec<skylight.types.SpaceId>)
     fn remove_window(id: u32)
     fn record(id: u32) -> Option<Record>
     fn subscriptions() -> Vec<u32>
-    fn emit(event: skylight_wm.WindowEvent)
-    fn commits() -> Vec<Vec<skylight_wm.Change>>
+    fn emit(event: skylight.events.WindowEvent)
+    fn commits() -> Vec<Vec<skylight.surfaces.Change>>
     fn released() -> Vec<u32>
-    fn set_error(error: Option<skylight_wm.Error>)
+    fn set_error(error: Option<skylight.windows.Error>)
     fn fail_context(value: bool)
 }
 
-priv struct State {
+priv struct WindowState {
     rows: Vec<Record> = []
     next_id: u32 = 1000000
     subscribed: Vec<u32> = []
     started: bool = false
-    events: Vec<skylight_wm.WindowEvent> = []
-    history: Vec<Vec<skylight_wm.Change>> = []
+    events: Vec<skylight.events.WindowEvent> = []
+    history: Vec<Vec<skylight.surfaces.Change>> = []
     released: Vec<u32> = []
-    error: Option<skylight_wm.Error> = .None
+    error: Option<skylight.windows.Error> = .None
     fail_context: bool = false
 }
 
-priv fn find(s: State, id: u32) -> Option<skylight_wm.Window> {
+priv fn find(s: WindowState, id: u32) -> Option<skylight.windows.Window> {
     for r in s.rows { if r.window.id == id { return .Some(r.window.clone()) } }
     .None
 }
 
-priv fn lookup(s: State, id: u32) -> Option<Record> {
+priv fn lookup(s: WindowState, id: u32) -> Option<Record> {
     for r in s.rows { if r.window.id == id { return .Some(r.clone()) } }
     .None
 }
 
-priv fn enumerate(s: State, spaces: Vec<skylight.types.SpaceId>) -> Vec<skylight_wm.Window> {
-    let result: Vec<skylight_wm.Window> = []
+priv fn enumerate(s: WindowState, spaces: Vec<skylight.types.SpaceId>) -> Vec<skylight.windows.Window> {
+    let result: Vec<skylight.windows.Window> = []
     for r in s.rows {
         for space in spaces {
             if r.spaces.contains(space) {
@@ -60,7 +61,7 @@ priv fn enumerate(s: State, spaces: Vec<skylight.types.SpaceId>) -> Vec<skylight
     result
 }
 
-priv fn apply(mut s: State, changes: Vec<skylight_wm.Change>) {
+priv fn apply(mut s: WindowState, changes: Vec<skylight.surfaces.Change>) {
     for change in changes {
         for r in mut s.rows {
             let id = r.window.id
@@ -83,14 +84,14 @@ priv fn apply(mut s: State, changes: Vec<skylight_wm.Change>) {
     s.history.push(changes.clone())
 }
 
-priv fn check_error(state: std.sync.Shared<std.sync.Mutex<State>>, error: skylight_wm.Error) fails { skylight_wm.Error } {
+priv fn check_window_error(state: std.sync.Shared<std.sync.Mutex<WindowState>>, error: skylight.windows.Error) fails { skylight.windows.Error } {
     if state.with_mutex({ mut s => s.error == .Some(error) }) { fail error }
 }
 
-pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces, Control needs { macos.graphics.CG } {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+pub layer Windows: skylight.windows.Windows, skylight.events.Events, skylight.surfaces.Surfaces, WindowControl needs { macos.graphics.CG } {
+    let state: std.sync.Shared<std.sync.Mutex<WindowState>> = std.sync.Shared.new_mutex<WindowState>(WindowState {})
 
-    fn set_window(window: skylight_wm.Window, spaces: Vec<skylight.types.SpaceId>) {
+    fn set_window(window: skylight.windows.Window, spaces: Vec<skylight.types.SpaceId>) {
         state.with_mutex { mut s =>
             s.rows.retain { r => r.window.id != window.id }
             s.rows.push(Record { window: window.clone(), spaces: spaces.clone() })
@@ -99,38 +100,38 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
     fn remove_window(id: u32) { state.with_mutex { mut s => s.rows.retain { r => r.window.id != id } } }
     fn record(id: u32) -> Option<Record> { state.with_mutex { mut s => lookup(s, id) } }
     fn subscriptions() -> Vec<u32> { state.with_mutex { mut s => s.subscribed.clone() } }
-    fn commits() -> Vec<Vec<skylight_wm.Change>> { state.with_mutex { mut s => s.history.clone() } }
+    fn commits() -> Vec<Vec<skylight.surfaces.Change>> { state.with_mutex { mut s => s.history.clone() } }
     fn released() -> Vec<u32> { state.with_mutex { mut s => s.released.clone() } }
-    fn set_error(error: Option<skylight_wm.Error>) { state.with_mutex { mut s => s.error = error } }
+    fn set_error(error: Option<skylight.windows.Error>) { state.with_mutex { mut s => s.error = error } }
     fn fail_context(value: bool) { state.with_mutex { mut s => s.fail_context = value } }
-    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<skylight_wm.Window> fails { skylight_wm.Error } {
-        check_error(state, .Query)?
+    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<skylight.windows.Window> fails { skylight.windows.Error } {
+        check_window_error(state, .Query)?
         state.with_mutex { mut s => enumerate(s, spaces) }
     }
-    fn snapshot(id: u32) -> Option<skylight_wm.Window> fails { skylight_wm.Error } {
-        check_error(state, .Query)?
+    fn snapshot(id: u32) -> Option<skylight.windows.Window> fails { skylight.windows.Error } {
+        check_window_error(state, .Query)?
         state.with_mutex { mut s => find(s, id) }
     }
     fn bounds(id: u32) -> Option<macos.Rect> {
         state.with_mutex { mut s => find(s, id).map { move w => w.frame } }
     }
-    fn owner(id: u32) -> Option<skylight_wm.Owner> {
+    fn owner(id: u32) -> Option<skylight.windows.Owner> {
         state.with_mutex { mut s => find(s, id).map { move w => w.owner } }
     }
     fn exists(id: u32) -> bool { state.with_mutex { mut s => find(s, id).is_some() } }
-    fn subscribe(ids: Vec<u32>) fails { skylight_wm.Error } {
-        check_error(state, .Subscription)?
+    fn subscribe(ids: Vec<u32>) fails { skylight.windows.Error } {
+        check_window_error(state, .Subscription)?
         state.with_mutex { mut s => s.subscribed = ids.clone() }
     }
-    fn start() fails { skylight_wm.Error } {
-        check_error(state, .Registration)?
+    fn start() fails { skylight.windows.Error } {
+        check_window_error(state, .Registration)?
         if state.with_mutex({ mut s => std.mem.replace(mut s.started, true) }) { fail .Registration }
     }
     fn poll_fd() -> i32 { state.with_mutex { mut s => if s.started { 1000002 } else { -1 } } }
-    fn emit(event: skylight_wm.WindowEvent) {
+    fn emit(event: skylight.events.WindowEvent) {
         state.with_mutex { mut s => if s.started { s.events.push(event) } }
     }
-    fn drain_events() -> Vec<skylight_wm.WindowEvent> {
+    fn drain_events() -> Vec<skylight.events.WindowEvent> {
         state.with_mutex { mut s => std.mem.replace(mut s.events, []) }
     }
     fn stop() {
@@ -139,22 +140,22 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             s.events.clear()
         }
     }
-    fn create(size: macos.Size) -> skylight_wm.Surface fails { skylight_wm.Error } {
-        check_error(state, .Surface)?
-        let frame = skylight_wm.initial_frame(size)
+    fn create(size: macos.Size) -> skylight.surfaces.Surface fails { skylight.windows.Error } {
+        check_window_error(state, .Surface)?
+        let frame = skylight.surfaces.initial_frame(size)
         if !frame.is_valid() { fail .Surface }
         let id = state.with_mutex { mut s =>
             while find(s, s.next_id).is_some() { s.next_id += 1 }
             let id = s.next_id
             s.next_id += 1
-            let owner = skylight_wm.Owner { connection: 1, pid: 1 }
-            s.rows.push(Record { window: skylight_wm.Window { id, owner, frame, ordered: false } })
+            let owner = skylight.windows.Owner { connection: 1, pid: 1 }
+            s.rows.push(Record { window: skylight.windows.Window { id, owner, frame, ordered: false } })
             id
         }
-        skylight_wm.surface(id)
+        skylight.surfaces.surface(id)
     }
-    fn shape(surface: skylight_wm.Surface, frame: macos.Rect) fails { skylight_wm.Error } {
-        check_error(state, .Surface)?
+    fn shape(surface: skylight.surfaces.Surface, frame: macos.Rect) fails { skylight.windows.Error } {
+        check_window_error(state, .Surface)?
         if !frame.is_valid() { fail .Surface }
         let id = surface.id()
         state.with_mutex { mut s =>
@@ -163,7 +164,7 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn resolution(surface: skylight_wm.Surface, scale: f64) {
+    fn resolution(surface: skylight.surfaces.Surface, scale: f64) {
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -171,7 +172,7 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn opacity(surface: skylight_wm.Surface, opaque: bool) {
+    fn opacity(surface: skylight.surfaces.Surface, opaque: bool) {
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -179,7 +180,7 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn tags(surface: skylight_wm.Surface, set: u64, clear: u64) {
+    fn tags(surface: skylight.surfaces.Surface, set: u64, clear: u64) {
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -187,8 +188,8 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn shadow(surface: skylight_wm.Surface, density: f64) fails { skylight_wm.Error } {
-        check_error(state, .Surface)?
+    fn shadow(surface: skylight.surfaces.Surface, density: f64) fails { skylight.windows.Error } {
+        check_window_error(state, .Surface)?
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -196,8 +197,8 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn add_spaces(surface: skylight_wm.Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight_wm.Error } {
-        check_error(state, .Surface)?
+    fn add_spaces(surface: skylight.surfaces.Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight.windows.Error } {
+        check_window_error(state, .Surface)?
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -205,8 +206,8 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn remove_spaces(surface: skylight_wm.Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight_wm.Error } {
-        check_error(state, .Surface)?
+    fn remove_spaces(surface: skylight.surfaces.Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight.windows.Error } {
+        check_window_error(state, .Surface)?
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -214,7 +215,7 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn flush(surface: skylight_wm.Surface) {
+    fn flush(surface: skylight.surfaces.Surface) {
         let id = surface.id()
         state.with_mutex { mut s =>
             for r in mut s.rows {
@@ -222,7 +223,7 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
             }
         }
     }
-    fn context(surface: skylight_wm.Surface) -> macos.graphics.Context fails { macos.graphics.Error } {
+    fn context(surface: skylight.surfaces.Surface) -> macos.graphics.Context fails { macos.graphics.Error } {
         let id = surface.id()
         if state.with_mutex({ mut s => s.fail_context }) { fail macos.graphics.Error {} }
         let .Some(r) = state.with_mutex({ mut s => lookup(s, id) }) else { fail macos.graphics.Error {} }
@@ -236,17 +237,18 @@ pub layer Server: skylight_wm.Windows, skylight_wm.Events, skylight_wm.Surfaces,
         }
         move ctx
     }
-    fn release(move surface: skylight_wm.Surface) {
-        let id = skylight_wm.consume(move surface)
+    fn release(move surface: skylight.surfaces.Surface) {
+        let id = skylight.surfaces.consume(move surface)
         state.with_mutex { mut s =>
             s.rows.retain { r => r.window.id != id }
             s.released.push(id)
         }
     }
-    fn commit(changes: Vec<skylight_wm.Change>) fails { skylight_wm.Error } {
-        check_error(state, .Transaction)?
+    fn commit(changes: Vec<skylight.surfaces.Change>) fails { skylight.windows.Error } {
+        check_window_error(state, .Transaction)?
         state.with_mutex { mut s => apply(mut s, changes) }
     }
 }
 
-pub bundle Fake = { macos.graphics.CG, Server }
+/// The fake window management layer with bitmap-backed drawing.
+pub bundle WindowServer = { macos.graphics.CG, Windows }

@@ -2,15 +2,16 @@
 
 [Documentation index](index.md)
 
-Use `skylight_wm.Live` beside `macos.Live` and [skylight.Live](skylight.md) on the
-main thread. A logged-in desktop is required. This package loads private functions
-at runtime and keeps SkyLight open for the process lifetime. macOS updates can
-change these interfaces. Read-only Space clients can keep using `skylight` alone.
+Use `skylight.Live` beside `macos.Live` on the main thread. A logged-in desktop is
+required. The services are `skylight.windows.Windows`, `skylight.events.Events` and
+`skylight.surfaces.Surfaces`. They load private functions on first use and keep
+SkyLight open for the process lifetime. macOS updates can change these interfaces.
+[Space queries](skylight.md) load their symbols separately.
 
 ## Query windows
 
 Pass `skylight.spaces.Spaces.snapshot()?.all_space_ids()` to
-`skylight_wm.Windows.windows`. Each row includes ID, parent, owner connection and
+`skylight.windows.Windows.windows`. Each row includes ID, parent, owner connection and
 PID, frame, tags, attributes, level, sublevel, ordered state and first corner
 radius (fallback 9 points). Rows without usable bounds or ownership are skipped.
 Choose eligible applications and windows in the caller. Use `Spaces.space_ids(id)`
@@ -23,12 +24,12 @@ offscreen windows. For a complete liveness check use `macos.windows.Windows.wind
 ## Notifications
 
 ```rust
-skylight_wm.Events.start()?
-defer skylight_wm.Events.stop()
-let fd = skylight_wm.Events.poll_fd()
+skylight.events.Events.start()?
+defer skylight.events.Events.stop()
+let fd = skylight.events.Events.poll_fd()
 macos.loop.MainLoop.watch(l, fd)?
 defer macos.loop.MainLoop.unwatch(l, fd)
-skylight_wm.Windows.subscribe(ids)?
+skylight.windows.Windows.subscribe(ids)?
 ```
 
 Start one stream per process. On `.Ready(fd)`, call `Events.drain_events()` and
@@ -64,8 +65,8 @@ Close each context before `Surfaces.release(move s)`.
 
 ## Tests
 
-Provide `skylight_wm.fake.Fake` with `macos.fake.Mac`. Use
-`skylight_wm.fake.Control.set_window(window, spaces)` and `remove_window(id)`.
+Provide `skylight.fake.WindowServer` with `macos.fake.Mac`. Use
+`skylight.fake.WindowControl.set_window(window, spaces)` and `remove_window(id)`.
 Queue packets with `emit(event)`, then call `macos.fake.Control.ready(fd)` to
 schedule delivery. Inspect `record(id)`, `subscriptions()`, `commits()` and
 `released()`. Use `set_error(.Some(.Transaction))` to fail commits without

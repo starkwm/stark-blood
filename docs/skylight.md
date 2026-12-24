@@ -4,7 +4,7 @@
 
 `skylight` queries macOS WindowServer Spaces through private `SkyLight.framework` symbols loaded at runtime. Its service declarations are in [`spaces.blood`](../pkg/skylight/src/spaces.blood), types in [`types.blood`](../pkg/skylight/src/types.blood), and errors in [`error.blood`](../pkg/skylight/src/error.blood).
 
-`skylight` is strictly read-only and declares no C callbacks, so consumers only need `--allow-ffi` without any `--allow-callback` flags.
+This page covers `skylight.spaces`, which is strictly read-only. The same package also does [window management](skylight-wm.md). `skylight` declares no C callbacks of its own, so it only needs `--allow-ffi`.
 
 ## Calls
 
@@ -44,7 +44,7 @@ Arguments are validated before contacting WindowServer: an empty `DisplayId`, a 
 
 ## Runtime loading, ABI, and threading
 
-`skylight` never links `SkyLight.framework`. `skylight.Live` opens `/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight` on first query with `dlopen(..., RTLD_NOW | RTLD_LOCAL)`, resolves the six `SLS*` symbols with `dlsym`, and calls `dlclose` when the `provide { skylight.Live }` scope ends.
+`skylight` never links `SkyLight.framework`. `skylight.Live` opens `/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight` on first query with `dlopen(..., RTLD_NOW | RTLD_LOCAL)`, resolves the six `SLS*` symbols with `dlsym`, and calls `dlclose` when the `provide { skylight.Live }` scope ends. Window management loads its own symbols separately, so a missing one there does not affect Space queries.
 
 - **C trampoline**: Blood `0.0.20` classifies `@indirect` `extern service`s as `.Unsafe` (which cannot be granted to external packages), so the six resolved function pointers are invoked through a small C trampoline in [`skylight_call.c`](../pkg/skylight/src/skylight_call.c). All CoreFoundation decoding and response validation live in Blood.
 - **Unsigned 64-bit `CFNumber` decoding**: CoreFoundation stores unsigned 64-bit integers above `i64.MAX` using its internal `kCFNumberSInt128Type` (`17`, `CFSInt128Struct { high: i64, low: u64 }`), while `kCFNumberSInt64Type` wraps them to negative signed values. [`system.blood`](../pkg/skylight/src/system.blood) reads integer `CFNumber`s through `kCFNumberSInt128Type` to preserve the full `u64` range and falls back to `kCFNumberSInt64Type` if `17` is rejected.

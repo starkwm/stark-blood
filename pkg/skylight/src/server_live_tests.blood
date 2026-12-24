@@ -1,0 +1,36 @@
+namespace skylight.server
+
+test "live hidden surface, queries and notification registration when STARK_WM_LIVE=1" {
+    provide { std.sys.Host, macos.Live, skylight.Live } {
+        if std.sys.Env.var("STARK_WM_LIVE") != .Some("1") { return }
+        let spaces = skylight.spaces.Spaces.snapshot()?.all_space_ids()
+        assert !spaces.is_empty()
+        let _ = skylight.windows.Windows.windows(spaces)?
+        skylight.events.Events.start()?
+        defer skylight.events.Events.stop()
+        assert skylight.events.Events.poll_fd() >= 0
+        let s = skylight.surfaces.Surfaces.create(macos.Size { width: 8.0, height: 8.0 })?
+        defer skylight.surfaces.Surfaces.release(move s)
+        let id = s.id()
+        skylight.windows.Windows.subscribe([id])?
+        defer { let _ = try skylight.windows.Windows.subscribe([]) }
+        let frame = macos.Rect { x: -10000.0, y: -10000.0, width: 12.0, height: 12.0 }
+        skylight.surfaces.Surfaces.shape(s, frame)?
+        skylight.surfaces.Surfaces.resolution(s, 2.0)
+        skylight.surfaces.Surfaces.opacity(s, false)
+        skylight.surfaces.Surfaces.tags(s, 262658, 2048)
+        skylight.surfaces.Surfaces.shadow(s, 0.0)?
+        let c = skylight.surfaces.Surfaces.context(s)?
+        defer macos.graphics.Context.close(move c)
+        c.clear(macos.Rect { x: 0.0, y: 0.0, width: 12.0, height: 12.0 })
+        c.flush()
+        skylight.surfaces.Surfaces.flush(s)
+        skylight.surfaces.Surfaces.commit([.Move(id, frame.origin()), .SetLevel(id, 0), .SetSublevel(id, 0), .OrderWindow(id, .Out, 0)])?
+        let .Some(w) = skylight.windows.Windows.snapshot(id)? else { fail skylight.windows.Error.Query }
+        assert skylight.windows.Windows.exists(id) && w.id == id
+        assert skylight.windows.Windows.owner(id) == .Some(w.owner)
+        assert skylight.windows.Windows.bounds(id) == .Some(w.frame)
+        assert w.frame.size() == frame.size()
+        let _ = skylight.events.Events.drain_events()
+    }
+}

@@ -20,8 +20,7 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 | [`macos`](docs/index.md) | Global hotkeys, key names, workspace lifecycle, CoreGraphics drawing, display geometry, CoreGraphics window lists, Accessibility window control, and timers/descriptors on one loop, with a fake Mac for tests |
 | [`configuration`](docs/configuration.md) | Byte-offset-preserving JSONC normalization and `kqueue` file watching, with a fake watcher for tests |
 | [`ipc`](docs/ipc.md) | Unix-domain control socket client, poll-driven server, Swift `StarkIPC`-compatible JSON messages, and an in-memory fake bus |
-| [`skylight`](docs/skylight.md) | Read-only macOS WindowServer Space queries via runtime-loaded `SkyLight.framework`, with a fake layer for tests |
-| [`skylight_wm`](docs/skylight-wm.md) | Window queries, event streams, border surfaces, atomic transactions and a fake server |
+| [`skylight`](docs/skylight.md) | macOS WindowServer [Space queries](docs/skylight.md) and [window management](docs/skylight-wm.md) via runtime-loaded `SkyLight.framework`, with fake layers for tests |
 
 ## Installation
 
@@ -51,19 +50,11 @@ blood pkg add github:starkwm/stark-blood --name=ipc --path=pkg/ipc --tag=v0.4.0 
 blood pkg lock
 ```
 
-Add `skylight` for read-only Space queries (no callbacks required):
+Add `skylight` for Space queries and window management (no additional callbacks required).
+It depends on `macos`, so add that at the same tag with the command above:
 
 ```sh
 blood pkg add github:starkwm/stark-blood --name=skylight --path=pkg/skylight --tag=v0.4.0 \
-  --allow-ffi
-blood pkg lock
-```
-
-For window management, add `macos`, `skylight` and `skylight_wm` at the same tag.
-Use the `macos` and `skylight` commands above, then add `skylight_wm` (no additional callbacks required):
-
-```sh
-blood pkg add github:starkwm/stark-blood --name=skylight_wm --path=pkg/skylight_wm --tag=v0.4.0 \
   --allow-ffi
 blood pkg lock
 ```
