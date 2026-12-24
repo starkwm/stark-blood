@@ -1,0 +1,110 @@
+/// In-memory WindowServer Space queries for tests without a macOS desktop.
+namespace skylight.fake
+
+/// What a test configures on the fake WindowServer.
+pub service Control {
+    /// Replaces the managed displays and their Spaces.
+    fn set_displays(move displays: Vec<skylight.types.DisplaySpaces>)
+    /// Sets the focused Space reported by `active_space` and `snapshot`.
+    fn set_active_space(space: Option<skylight.types.SpaceId>)
+    /// Overrides `current_space(display)` independently of `displays`.
+    fn set_current_space(display: skylight.types.DisplayId, space: Option<skylight.types.SpaceId>)
+    /// Overrides the `SpaceType` returned by `space_type(space)`.
+    fn set_space_type(space: skylight.types.SpaceId, kind: skylight.types.SpaceType)
+    /// Sets the Space memberships reported for `window_id` (deduplicated preserving order).
+    fn set_window_spaces(window_id: u32, move spaces: Vec<skylight.types.SpaceId>)
+    /// Injects an error that subsequent `Spaces` queries fail with after argument validation.
+    fn set_error(err: Option<skylight.error.Error>)
+}
+
+priv struct State {
+    displays: Vec<skylight.types.DisplaySpaces> = []
+    active_space_id: Option<skylight.types.SpaceId> = .None
+    current_overrides: Map<skylight.types.DisplayId, Option<skylight.types.SpaceId>> = Map.new()
+    space_types: Map<skylight.types.SpaceId, skylight.types.SpaceType> = Map.new()
+    window_spaces: Map<u32, Vec<skylight.types.SpaceId>> = Map.new()
+    error: Option<skylight.error.Error> = .None
+}
+
+priv fn dedup_space_ids(ids: [skylight.types.SpaceId]) -> Vec<skylight.types.SpaceId> {
+    let seen = Set.new<skylight.types.SpaceId>()
+    let out: Vec<skylight.types.SpaceId> = []
+    for id in ids {
+        if seen.insert(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn check_error(state: std.sync.Shared<std.sync.Mutex<State>>) fails { skylight.error.Error } {
+    if state.with_mutex({ mut s => s.error.clone() }) is .Some(err) { fail err }
+}
+
+priv fn lookup_current(s: State, display: skylight.types.DisplayId) -> Option<skylight.types.SpaceId> {
+    if s.current_overrides.lookup(display) is .Some(overridden) { return overridden }
+    for d in s.displays {
+        if d.id == display { return d.current_space_id }
+    }
+    .None
+}
+
+priv fn lookup_space_type(s: State, space: skylight.types.SpaceId) -> Option<skylight.types.SpaceType> {
+    if s.space_types.lookup(space) is .Some(kind) { return .Some(kind) }
+    for d in s.displays {
+        for sp in d.spaces {
+            if sp.id == space { return .Some(sp.kind) }
+        }
+    }
+    .None
+}
+
+pub layer Spaces: skylight.spaces.Spaces, Control {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+
+    fn snapshot() -> skylight.types.SpaceSnapshot fails { skylight.error.Error } {
+        check_error(state)?
+        state.with_mutex { mut s =>
+            skylight.types.SpaceSnapshot { displays: s.displays.clone(), active_space_id: s.active_space_id }
+        }
+    }
+    fn active_space() -> Option<skylight.types.SpaceId> fails { skylight.error.Error } {
+        check_error(state)?
+        state.with_mutex { mut s => s.active_space_id }
+    }
+    fn current_space(display: skylight.types.DisplayId) -> Option<skylight.types.SpaceId> fails { skylight.error.Error } {
+        skylight.spaces.validate_display(display)?
+        check_error(state)?
+        state.with_mutex { mut s => lookup_current(s, display) }
+    }
+    fn space_type(space: skylight.types.SpaceId) -> skylight.types.SpaceType fails { skylight.error.Error } {
+        skylight.spaces.validate_space(space)?
+        check_error(state)?
+        let found = state.with_mutex { mut s => lookup_space_type(s, space) }
+        let .Some(kind) = found else { fail .QueryFailed("SLSSpaceGetType") }
+        kind
+    }
+    fn space_ids(window_id: u32) -> Vec<skylight.types.SpaceId> fails { skylight.error.Error } {
+        skylight.spaces.validate_window(window_id)?
+        check_error(state)?
+        state.with_mutex { mut s => s.window_spaces.lookup(window_id) ?? [] }
+    }
+
+    fn set_displays(move displays: Vec<skylight.types.DisplaySpaces>) {
+        state.with_mutex { mut s => s.displays = move displays }
+    }
+    fn set_active_space(space: Option<skylight.types.SpaceId>) {
+        state.with_mutex { mut s => s.active_space_id = space }
+    }
+    fn set_current_space(display: skylight.types.DisplayId, space: Option<skylight.types.SpaceId>) {
+        state.with_mutex { mut s => s.current_overrides.insert(display.clone(), space) }
+    }
+    fn set_space_type(space: skylight.types.SpaceId, kind: skylight.types.SpaceType) {
+        state.with_mutex { mut s => s.space_types.insert(space, kind) }
+    }
+    fn set_window_spaces(window_id: u32, move spaces: Vec<skylight.types.SpaceId>) {
+        let unique = dedup_space_ids(spaces)
+        state.with_mutex { mut s => s.window_spaces.insert(window_id, move unique) }
+    }
+    fn set_error(err: Option<skylight.error.Error>) {
+        state.with_mutex { mut s => s.error = err.clone() }
+    }
+}

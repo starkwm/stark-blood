@@ -1,0 +1,282 @@
+/// Tests of CoreFoundation decoding, dynamic SkyLight loading, and optional live desktop queries.
+namespace skylight.spaces
+
+priv fn parse_plist_value(body: str) -> u64 needs { skylight.system.Sys } {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">${body}</plist>"
+    let bytes = std.bytes.of_str(xml)
+    let data = skylight.system.Sys.cf_data_create(0, bytes, bytes.len().to_i64())
+    if data == 0 { return 0 }
+    defer skylight.system.Sys.cf_release(data)
+    skylight.system.Sys.cf_plist_create_with_data(0, data, 0, 0, 0)
+}
+
+priv fn find_onscreen_layer0_window() -> Option<u32> needs { std.sys.Process } {
+    let script = """
+import ctypes
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]; cf.CFArrayGetCount.restype = ctypes.c_long
+cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]; cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]; cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]; cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]; cf.CFNumberGetValue.restype = ctypes.c_bool
+cf.CFRelease.argtypes = [ctypes.c_void_p]
+cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]; cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+wlist = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
+k_layer = cf.CFStringCreateWithCString(None, b"kCGWindowLayer", 0x08000100)
+k_num = cf.CFStringCreateWithCString(None, b"kCGWindowNumber", 0x08000100)
+found = ""
+if wlist:
+    for i in range(cf.CFArrayGetCount(wlist)):
+        d = cf.CFArrayGetValueAtIndex(wlist, i)
+        lv = cf.CFDictionaryGetValue(d, k_layer)
+        nv = cf.CFDictionaryGetValue(d, k_num)
+        if lv and nv:
+            layer, num = ctypes.c_int64(0), ctypes.c_int64(0)
+            if cf.CFNumberGetValue(lv, 4, ctypes.byref(layer)) and cf.CFNumberGetValue(nv, 4, ctypes.byref(num)):
+                if layer.value == 0 and num.value > 0:
+                    found = str(num.value)
+                    break
+    cf.CFRelease(wlist)
+cf.CFRelease(k_layer); cf.CFRelease(k_num)
+print(found)
+"""
+    let cmd = std.sys.Command {
+        program: "/usr/bin/python3"
+        args: ["-c", move script]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5_000_000_000
+    }
+    let out = try { Option.Some(std.sys.run_bytes(cmd, 4096)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(res) = out else { return .None }
+    if res.status != std.sys.Exit.Code(0) { return .None }
+    let text = try { std.text.from_utf8(res.stdout)? } catch { std.Malformed { .. } => return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try { Option.Some(std.num.parse_u64(trimmed)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    if parsed is .Some(v) && v > 0 && v <= std.u32.MAX.to_u64() { .Some(v.to_u32()) } else { .None }
+}
+
+test "CF decoding distinguishes booleans, floats, signed integers, independent unsigned 64-bit numbers, strings, arrays, and dicts" {
+    provide { skylight.system.Sys } {
+        // Signed integer CFNumbers
+        let n_zero = skylight.system.cf_number_i64(0)
+        assert n_zero != 0
+        defer skylight.system.Sys.cf_release(n_zero)
+        assert skylight.system.decode_cf_value(n_zero) == .UInt(0)
+
+        let n_neg = skylight.system.cf_number_i64(-1)
+        assert n_neg != 0
+        defer skylight.system.Sys.cf_release(n_neg)
+        assert skylight.system.decode_cf_value(n_neg) == .Int(-1)
+
+        // Independent CoreFoundation plist fixtures (constructed without our private SInt128 constant)
+        let plist_u64_max = parse_plist_value("<integer>18446744073709551615</integer>")
+        assert plist_u64_max != 0
+        defer skylight.system.Sys.cf_release(plist_u64_max)
+        assert skylight.system.decode_cf_value(plist_u64_max) == .UInt(std.u64.MAX)
+
+        let plist_above_i64 = parse_plist_value("<integer>9223372036854775808</integer>")
+        assert plist_above_i64 != 0
+        defer skylight.system.Sys.cf_release(plist_above_i64)
+        assert skylight.system.decode_cf_value(plist_above_i64) == .UInt(9_223_372_036_854_775_808)
+
+        let plist_neg = parse_plist_value("<integer>-1</integer>")
+        assert plist_neg != 0
+        defer skylight.system.Sys.cf_release(plist_neg)
+        assert skylight.system.decode_cf_value(plist_neg) == .Int(-1)
+
+        let plist_true = parse_plist_value("<true/>")
+        assert plist_true != 0
+        defer skylight.system.Sys.cf_release(plist_true)
+        assert skylight.system.decode_cf_value(plist_true) == .Bool(true)
+
+        let plist_false = parse_plist_value("<false/>")
+        assert plist_false != 0
+        defer skylight.system.Sys.cf_release(plist_false)
+        assert skylight.system.decode_cf_value(plist_false) == .Bool(false)
+
+        let plist_real = parse_plist_value("<real>1.5</real>")
+        assert plist_real != 0
+        defer skylight.system.Sys.cf_release(plist_real)
+        assert skylight.system.decode_cf_value(plist_real) == .Float(1.5)
+
+        // Float CFNumber is decoded as .Float (rejected by parser for integer IDs)
+        let f_val: f64 = 2.0
+        let n_float = skylight.system.Sys.cf_number_create_f64(0, skylight.system.CF_NUMBER_FLOAT64, mut f_val)
+        assert n_float != 0
+        defer skylight.system.Sys.cf_release(n_float)
+        assert skylight.system.decode_cf_value(n_float) == .Float(2.0)
+
+        // CFString (empty and non-empty UTF-8)
+        let s_empty = skylight.system.cf_string("")
+        assert s_empty != 0
+        defer skylight.system.Sys.cf_release(s_empty)
+        assert skylight.system.decode_cf_value(s_empty) == .String("")
+
+        let s_main = skylight.system.cf_string("Main")
+        assert s_main != 0
+        defer skylight.system.Sys.cf_release(s_main)
+        assert skylight.system.decode_cf_value(s_main) == .String("Main")
+
+        // CFArray containing a CFNumber
+        let arr = skylight.system.cf_array_single(plist_u64_max)
+        assert arr != 0
+        defer skylight.system.Sys.cf_release(arr)
+        assert skylight.system.decode_cf_array(arr) == .Some([.UInt(std.u64.MAX)])
+        assert skylight.system.decode_cf_array(s_main) == .None
+
+        // CFDictionary with string keys decodes to .Dict; non-string keys decode to .Null
+        let k_slot = skylight.system.words(1)
+        assert k_slot != 0
+        defer skylight.system.Sys.free(k_slot)
+        let v_slot = skylight.system.words(1)
+        assert v_slot != 0
+        defer skylight.system.Sys.free(v_slot)
+        skylight.system.set_word(k_slot, 0, s_main)
+        skylight.system.set_word(v_slot, 0, plist_u64_max)
+        let good_dict = skylight.system.Sys.cf_dict_create(0, k_slot, v_slot, 1, 0, 0)
+        assert good_dict != 0
+        defer skylight.system.Sys.cf_release(good_dict)
+        let expected_map = Map.new<str, skylight.parser.RawValue>()
+        expected_map.insert("Main", .UInt(std.u64.MAX))
+        assert skylight.system.decode_cf_value(good_dict) == .Dict(move expected_map)
+
+        skylight.system.set_word(k_slot, 0, n_zero)
+        let bad_dict = skylight.system.Sys.cf_dict_create(0, k_slot, v_slot, 1, 0, 0)
+        assert bad_dict != 0
+        defer skylight.system.Sys.cf_release(bad_dict)
+        assert skylight.system.decode_cf_value(bad_dict) == .Null
+    }
+}
+
+test "CFString decoding preserves embedded NUL bytes in values and dictionary keys" {
+    provide { skylight.system.Sys } {
+        let with_nul = skylight.system.cf_string("Main\0B")
+        assert with_nul != 0
+        defer skylight.system.Sys.cf_release(with_nul)
+        assert skylight.system.decode_cf_value(with_nul) == .String("Main\0B")
+        assert skylight.system.decode_cf_value(with_nul) != .String("Main")
+
+        // A dictionary with key "Spaces\0extra" must not collide with or masquerade as "Spaces".
+        let k_id = skylight.system.cf_string("Display Identifier")
+        assert k_id != 0
+        defer skylight.system.Sys.cf_release(k_id)
+        let v_id = skylight.system.cf_string("Main")
+        assert v_id != 0
+        defer skylight.system.Sys.cf_release(v_id)
+        let k_bad_spaces = skylight.system.cf_string("Spaces\0extra")
+        assert k_bad_spaces != 0
+        defer skylight.system.Sys.cf_release(k_bad_spaces)
+        let empty_arr = skylight.system.Sys.cf_array_create(0, 0, 0, skylight.system.array_callbacks())
+        assert empty_arr != 0
+        defer skylight.system.Sys.cf_release(empty_arr)
+
+        let keys = skylight.system.words(2)
+        assert keys != 0
+        defer skylight.system.Sys.free(keys)
+        let vals = skylight.system.words(2)
+        assert vals != 0
+        defer skylight.system.Sys.free(vals)
+        skylight.system.set_word(keys, 0, k_id)
+        skylight.system.set_word(vals, 0, v_id)
+        skylight.system.set_word(keys, 1, k_bad_spaces)
+        skylight.system.set_word(vals, 1, empty_arr)
+
+        let dict = skylight.system.Sys.cf_dict_create(0, keys, vals, 2, 0, 0)
+        assert dict != 0
+        defer skylight.system.Sys.cf_release(dict)
+        let decoded = skylight.system.decode_cf_value(dict)
+
+        let err = try {
+            let _ = skylight.parser.displays([decoded])?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(.MalformedResponse("displays[0]"))
+    }
+}
+
+test "dynamic loader reports missing framework and missing symbols" {
+    provide { skylight.system.Sys } {
+        let missing_fw = try {
+            let h = skylight.system.open_library(c"/System/Library/PrivateFrameworks/NonexistentStarkSkyLight.framework/Nonexistent")?
+            let _ = skylight.system.Sys.dlclose(h)
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        let ok_fw = if missing_fw is .Some(.FrameworkUnavailable(msg)) { !msg.is_empty() } else { false }
+        assert ok_fw
+
+        let h = skylight.system.open_handles()?
+        defer skylight.system.Sys.dlclose(h.library)
+        let missing_sym = try {
+            let _ = skylight.system.resolve_symbol(h.library, c"stark_skylight_missing_symbol", "stark_skylight_missing_symbol")?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert missing_sym == .Some(.SymbolUnavailable("stark_skylight_missing_symbol"))
+    }
+}
+
+test "live layer validates arguments before opening a connection" {
+    provide { skylight.Live } {
+        let bad_display = try {
+            let _ = Spaces.current_space(skylight.types.DisplayId { value: "" })?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_display == .Some(.InvalidArgument("display"))
+
+        let bad_space = try {
+            let _ = Spaces.space_type(skylight.types.SpaceId { value: 0 })?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_space == .Some(.InvalidArgument("space"))
+
+        let bad_window = try {
+            let _ = Spaces.space_ids(0)?
+            Option<skylight.error.Error>.None
+        } catch {
+            e => .Some(e)
+        }
+        assert bad_window == .Some(.InvalidArgument("window_id"))
+    }
+}
+
+test "live desktop snapshot matches current_space and space_type when STARK_SKYLIGHT_LIVE=1" {
+    provide { std.sys.Host, skylight.Live } {
+        if std.sys.Env.var("STARK_SKYLIGHT_LIVE") != .Some("1") { return }
+
+        let snap = Spaces.snapshot()?
+        assert !snap.displays.is_empty()
+        assert snap.is_complete()
+
+        for display in snap.displays {
+            assert Spaces.current_space(display.id)? == display.current_space_id
+            for space in display.spaces {
+                assert Spaces.space_type(space.id)? == space.kind
+            }
+        }
+
+        if find_onscreen_layer0_window() is .Some(wid) {
+            let membership = Spaces.space_ids(wid)?
+            assert !membership.is_empty()
+            let all = snap.all_space_ids()
+            for id in membership {
+                assert all.contains(id)
+            }
+        } else {
+            // Desktop has no eligible onscreen layer-0 application window; still verify the query succeeds.
+            let _ = Spaces.space_ids(1)?
+        }
+    }
+}

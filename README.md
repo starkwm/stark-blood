@@ -20,6 +20,7 @@ Tested on macOS 27. Blood is pre-alpha and changes without backward compatibilit
 | [`macos`](docs/index.md) | Global hotkeys, key names, application changes, timers and readable descriptors on one loop, with a fake Mac for tests |
 | [`configuration`](docs/configuration.md) | Byte-offset-preserving JSONC normalization and `kqueue` file watching, with a fake watcher for tests |
 | [`ipc`](docs/ipc.md) | Unix-domain control socket client, poll-driven server, Swift `StarkIPC`-compatible JSON messages, and an in-memory fake bus |
+| [`skylight`](docs/skylight.md) | Read-only macOS WindowServer Space queries via runtime-loaded `SkyLight.framework`, with a fake layer for tests |
 
 ## Installation
 
@@ -46,6 +47,14 @@ Add `ipc` (no callbacks or Apple frameworks required):
 ```sh
 blood pkg add github:starkwm/stark-blood --name=ipc --path=pkg/ipc \
   --caps=Clock,Fs,Net --allow-ffi
+blood pkg lock
+```
+
+Add `skylight` for read-only Space queries (no callbacks required):
+
+```sh
+blood pkg add github:starkwm/stark-blood --name=skylight --path=pkg/skylight \
+  --allow-ffi
 blood pkg lock
 ```
 
@@ -111,6 +120,7 @@ Browse the [documentation index](docs/index.md):
 - [Testing](docs/testing.md): the fake Mac.
 - [Configuration](docs/configuration.md): JSONC normalization, file watching, and the fake watcher.
 - [Control IPC](docs/ipc.md): Unix-domain client, poll-driven server, wire messages, and fake bus.
+- [SkyLight Spaces](docs/skylight.md): read-only WindowServer Space queries and fake layer.
 
 ## Development
 

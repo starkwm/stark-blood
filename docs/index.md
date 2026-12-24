@@ -9,6 +9,7 @@
 - [Testing](testing.md): the fake Mac.
 - [Configuration](configuration.md): JSONC normalization, `kqueue` file watching, and the fake watcher.
 - [Control IPC](ipc.md): Unix-domain control socket client, poll-driven server, wire messages, and fake bus.
+- [SkyLight Spaces](skylight.md): read-only WindowServer Space queries and the fake layer.
 
 ## Layers
 
@@ -18,7 +19,9 @@ Provide `configuration.Live` in `main` beside `std.sys.Host` for the live file w
 
 Provide `ipc.Live` in `main` beside `std.sys.Host` for the live control socket layer, or `ipc.fake.Bus` in a test. Functions that need `ipc.service.ControlSocket` work with either.
 
-`macos.system`, `configuration.system`, and `ipc.posix` are there for the live layers to use. Do not call them directly.
+Provide `skylight.Live` in `main` for live WindowServer Space queries, or `skylight.fake.Spaces` in a test. Functions that need `skylight.spaces.Spaces` work with either.
+
+`macos.system`, `configuration.system`, `ipc.posix`, and `skylight.system` are there for the live layers to use. Do not call them directly.
 
 ## Memory safety
 

@@ -1,0 +1,25 @@
+/// Read-only macOS WindowServer Space queries via runtime-loaded SkyLight, with a test layer.
+Package {
+    name: "skylight"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "stark_skylight_*",
+            "dlopen",
+            "dlclose",
+            "dlerror",
+            "dlsym",
+            "CF*",
+            "kCFTypeArrayCallBacks",
+            "calloc",
+            "free",
+            "memcpy",
+            "strlen",
+        ]
+        macos: Link {
+            c_sources: ["src/skylight_call.c"]
+            frameworks: ["CoreFoundation"]
+        }
+    }
+}

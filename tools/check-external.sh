@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds external consumers against the last commit of `macos`, `configuration`, and `ipc`.
+# Builds external consumers against the last commit of `macos`, `configuration`, `ipc`, and `skylight`.
 # Some compiler rules only apply across the external package boundary.
 set -eu
 
@@ -239,3 +239,55 @@ EOF
 "$blood" pkg lock
 "$blood" build ipc_loop_check.main -o ipc_loop_check
 ./ipc_loop_check "$work/loop.sock"
+
+cd "$work"
+"$blood" new spaces_check
+cd spaces_check
+cat > main.blood <<'EOF'
+namespace spaces_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, skylight.Live } {
+        try {
+            let snap = skylight.spaces.Spaces.snapshot()?
+            let _ = skylight.spaces.Spaces.active_space()?
+            let _ = skylight.spaces.Spaces.current_space(skylight.types.DisplayId { value: "Main" })?
+            let _ = skylight.spaces.Spaces.space_ids(1)?
+            if snap.displays.len() > 0 && snap.displays[0].spaces.len() > 0 {
+                let _ = skylight.spaces.Spaces.space_type(snap.displays[0].spaces[0].id)?
+            }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("${e}")
+                1
+            }
+        }
+    }
+}
+
+test "fake spaces works across external package boundary" {
+    provide { skylight.fake.Spaces } {
+        let s1 = skylight.types.SpaceId { value: 1 }
+        skylight.fake.Control.set_displays([
+            skylight.types.DisplaySpaces {
+                id: skylight.types.DisplayId { value: "Main" }
+                spaces: [skylight.types.Space { id: s1, kind: .Desktop }]
+                current_space_id: .Some(s1)
+            },
+        ])
+        skylight.fake.Control.set_active_space(.Some(s1))
+        assert skylight.spaces.Spaces.snapshot()?.is_complete()
+        assert skylight.spaces.Spaces.space_type(s1)? == .Desktop
+    }
+}
+EOF
+"$blood" pkg add "file://$root" --name=skylight --path=pkg/skylight --rev="$rev" --allow-ffi
+"$blood" pkg lock
+"$blood" check
+"$blood" test
+"$blood" build spaces_check.main -o spaces_check
+if otool -L spaces_check | grep -q SkyLight; then
+    echo "unexpected direct link to SkyLight.framework" >&2
+    exit 1
+fi

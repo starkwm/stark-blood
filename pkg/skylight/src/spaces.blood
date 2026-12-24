@@ -1,0 +1,63 @@
+/// Read-only WindowServer Space query service.
+///
+/// `Spaces` is non-shareable and WindowServer queries should be made on the main thread.
+namespace skylight.spaces
+
+pub service Spaces {
+    /// Copies the managed display Space lists and the active Space ID.
+    fn snapshot() -> skylight.types.SpaceSnapshot fails { skylight.error.Error }
+    /// Returns `.None` when WindowServer reports zero.
+    fn active_space() -> Option<skylight.types.SpaceId> fails { skylight.error.Error }
+    /// Returns `.None` for an unknown display or during a Space transition.
+    fn current_space(display: skylight.types.DisplayId) -> Option<skylight.types.SpaceId> fails { skylight.error.Error }
+    /// Returns the Space type for `space`.
+    fn space_type(space: skylight.types.SpaceId) -> skylight.types.SpaceType fails { skylight.error.Error }
+    /// Returns the Space IDs containing `window_id`, deduplicated in WindowServer order.
+    /// Empty means no reported membership, including a window that has disappeared.
+    fn space_ids(window_id: u32) -> Vec<skylight.types.SpaceId> fails { skylight.error.Error }
+}
+
+fn validate_display(display: skylight.types.DisplayId) fails { skylight.error.Error } {
+    if display.value.is_empty() { fail .InvalidArgument("display") }
+}
+
+fn validate_space(space: skylight.types.SpaceId) fails { skylight.error.Error } {
+    if space.value == 0 { fail .InvalidArgument("space") }
+}
+
+fn validate_window(window_id: u32) fails { skylight.error.Error } {
+    if window_id == 0 { fail .InvalidArgument("window_id") }
+}
+
+priv fn space_id_or_none(raw: u64) -> Option<skylight.types.SpaceId> {
+    if raw == 0 { .None } else { .Some(skylight.types.SpaceId { value: raw }) }
+}
+
+priv fn decode_space_type(raw: i32) -> skylight.types.SpaceType fails { skylight.error.Error } {
+    if raw < 0 { fail .QueryFailed("SLSSpaceGetType") }
+    skylight.types.SpaceType.from_raw(raw)
+}
+
+/// Live client layer shared by `skylight.Live` (via `skylight.system.Backend.Live`) and stub-backed tests.
+pub layer Spaces.Live: Spaces needs { skylight.system.Backend } {
+    fn snapshot() -> skylight.types.SpaceSnapshot fails { skylight.error.Error } {
+        let displays = skylight.parser.displays(skylight.system.Backend.display_spaces()?)?
+        let active = space_id_or_none(skylight.system.Backend.active_space()?)
+        skylight.types.SpaceSnapshot { displays: move displays, active_space_id: active }
+    }
+    fn active_space() -> Option<skylight.types.SpaceId> fails { skylight.error.Error } {
+        space_id_or_none(skylight.system.Backend.active_space()?)
+    }
+    fn current_space(display: skylight.types.DisplayId) -> Option<skylight.types.SpaceId> fails { skylight.error.Error } {
+        validate_display(display)?
+        space_id_or_none(skylight.system.Backend.current_space(display.value)?)
+    }
+    fn space_type(space: skylight.types.SpaceId) -> skylight.types.SpaceType fails { skylight.error.Error } {
+        validate_space(space)?
+        decode_space_type(skylight.system.Backend.space_type(space.value)?)?
+    }
+    fn space_ids(window_id: u32) -> Vec<skylight.types.SpaceId> fails { skylight.error.Error } {
+        validate_window(window_id)?
+        skylight.parser.identifiers(skylight.system.Backend.spaces_for_window(window_id)?)?
+    }
+}

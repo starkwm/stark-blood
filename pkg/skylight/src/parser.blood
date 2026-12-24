@@ -1,0 +1,100 @@
+/// Strict parser for decoded CoreFoundation WindowServer responses.
+/// Fails on invalid entries so a partial response cannot appear complete.
+namespace skylight.parser
+
+/// A decoded CoreFoundation value, kept independent of CoreFoundation so the parser is testable without it.
+@derive(Eq, Show)
+pub enum RawValue {
+    String(str)
+    Int(i64)
+    UInt(u64)
+    Float(f64)
+    Bool(bool)
+    Array(Vec<RawValue>)
+    Dict(Map<str, RawValue>)
+    Null
+}
+
+/// Parses the display Space list returned by `SLSCopyManagedDisplaySpaces`.
+pub fn displays(values: [RawValue]) -> Vec<skylight.types.DisplaySpaces> fails { skylight.error.Error } {
+    let seen = Set.new<skylight.types.DisplayId>()
+    let parsed: Vec<skylight.types.DisplaySpaces> = []
+    for index in 0..values.len() {
+        let path = "displays[${index}]"
+        let .Dict(info) = values[index] else { fail .MalformedResponse(move path) }
+        let .Some(.String(name)) = info.get_view("Display Identifier") else { fail .MalformedResponse(move path) }
+        if name.is_empty() { fail .MalformedResponse(move path) }
+        let .Some(.Array(raw_spaces)) = info.get_view("Spaces") else { fail .MalformedResponse(move path) }
+
+        let display_id = skylight.types.DisplayId { value: name.clone() }
+        if !seen.insert(display_id.clone()) {
+            fail .MalformedResponse("${path}.Display Identifier")
+        }
+
+        let seen_spaces = Set.new<skylight.types.SpaceId>()
+        let spaces: Vec<skylight.types.Space> = []
+        for offset in 0..raw_spaces.len() {
+            let space_path = "${path}.Spaces[${offset}]"
+            let .Dict(entry) = raw_spaces[offset] else { fail .MalformedResponse(move space_path) }
+            let id = parse_identifier(entry, space_path)?
+            if !seen_spaces.insert(id) { fail .MalformedResponse(move space_path) }
+            let .Some(raw_kind) = entry.get_view("type") else { fail .MalformedResponse(move space_path) }
+            let .Some(kind_raw) = parse_space_type(raw_kind) else { fail .MalformedResponse(move space_path) }
+            spaces.push(skylight.types.Space { id, kind: skylight.types.SpaceType.from_raw(kind_raw) })
+        }
+
+        let current: Option<skylight.types.SpaceId> = .None
+        if info.get_view("Current Space") is .Some(raw_current) {
+            let current_path = "${path}.Current Space"
+            let .Dict(entry) = raw_current else { fail .MalformedResponse(move current_path) }
+            current = .Some(parse_identifier(entry, current_path)?)
+        }
+
+        parsed.push(skylight.types.DisplaySpaces { id: move display_id, spaces: move spaces, current_space_id: current })
+    }
+    parsed
+}
+
+/// Parses and deduplicates Space IDs returned by `SLSCopySpacesForWindows`, preserving order.
+pub fn identifiers(values: [RawValue]) -> Vec<skylight.types.SpaceId> fails { skylight.error.Error } {
+    let seen = Set.new<skylight.types.SpaceId>()
+    let result: Vec<skylight.types.SpaceId> = []
+    for index in 0..values.len() {
+        let .Some(raw) = parse_space_id(values[index]) else { fail .MalformedResponse("spaces[${index}]") }
+        let id = skylight.types.SpaceId { value: raw }
+        if seen.insert(id) { result.push(id) }
+    }
+    result
+}
+
+priv fn parse_identifier(entry: Map<str, RawValue>, path: str) -> skylight.types.SpaceId fails { skylight.error.Error } {
+    // WindowServer uses both keys. If both exist, they must agree.
+    let id: Option<u64> = .None
+    let keys: [str; 2] = ["ManagedSpaceID", "id64"]
+    for i in 0u64..2 {
+        let key = keys[i]
+        if entry.get_view(key) is .Some(raw) {
+            let .Some(value) = parse_space_id(raw) else { fail .MalformedResponse("${path}.${key}") }
+            if id is .Some(existing) && existing != value { fail .MalformedResponse(path.clone()) }
+            id = .Some(value)
+        }
+    }
+    let .Some(resolved) = id else { fail .MalformedResponse(path.clone()) }
+    skylight.types.SpaceId { value: resolved }
+}
+
+priv fn parse_space_id(raw: RawValue) -> Option<u64> {
+    match raw {
+        .Int(v) => if v > 0 { .Some(v.to_u64()) } else { .None }
+        .UInt(v) => if v > 0 { .Some(v) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn parse_space_type(raw: RawValue) -> Option<i32> {
+    match raw {
+        .Int(v) => if v >= 0 && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None }
+        .UInt(v) => if v <= std.i32.MAX.to_u64() { .Some(v.to_i32()) } else { .None }
+        _ => .None
+    }
+}
