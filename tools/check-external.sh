@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds external consumers against the last commit of `macos`, `configuration`, `ipc`, `skylight`, and `skylight_wm`.
+# Builds external consumers against the last commit of `macos`, `configuration`, `ipc`, and `skylight`.
 # Some compiler rules only apply across the external package boundary.
 set -eu
 
@@ -309,6 +309,8 @@ EOF
 cd "$work"
 "$blood" new spaces_check
 cd spaces_check
+# Blood requires explicit local access for sibling dependencies of a file:// package.
+export BLOOD_PKG_ALLOW_LOCAL=1
 cat > main.blood <<'EOF'
 namespace spaces_check
 
@@ -348,6 +350,8 @@ test "fake spaces works across external package boundary" {
     }
 }
 EOF
+"$blood" pkg add "file://$root" --name=macos --path=pkg/macos --rev="$rev" \
+  --allow-ffi --allow-callback stark_macos_app_changed --allow-callback stark_macos_layout_changed --allow-callback stark_macos_ready --allow-callback stark_macos_tap
 "$blood" pkg add "file://$root" --name=skylight --path=pkg/skylight --rev="$rev" --allow-ffi
 "$blood" pkg lock
 "$blood" check
@@ -364,36 +368,36 @@ cd wm_check
 cat > main.blood <<'EOF'
 namespace wm_check
 
-pub fn main() -> () fails { macos.loop.Error, skylight_wm.Error } {
-    provide { macos.Live, skylight_wm.Live } {
+pub fn main() -> () fails { macos.loop.Error, skylight.windows.Error } {
+    provide { macos.Live, skylight.Live } {
         let l = macos.loop.MainLoop.open()?
         defer macos.loop.MainLoop.close(move l)
         let _ = macos.lifecycle.Lifecycle.prohibit_activation()
         let _ = macos.lifecycle.Lifecycle.observe(l)?
         let _ = macos.lifecycle.Lifecycle.drain(l)
-        skylight_wm.Events.start()?
-        defer skylight_wm.Events.stop()
-        let fd = skylight_wm.Events.poll_fd()
+        skylight.events.Events.start()?
+        defer skylight.events.Events.stop()
+        let fd = skylight.events.Events.poll_fd()
         macos.loop.MainLoop.watch(l, fd)?
         defer macos.loop.MainLoop.unwatch(l, fd)
-        let _ = skylight_wm.Events.drain_events()
-        let _ = skylight_wm.Windows.snapshot(1)?
+        let _ = skylight.events.Events.drain_events()
+        let _ = skylight.windows.Windows.snapshot(1)?
     }
 }
 
 test "external lifecycle and fake border context" {
-    provide { macos.fake.Mac, skylight_wm.fake.Fake } {
+    provide { macos.fake.Mac, skylight.fake.WindowServer } {
         let l = macos.loop.MainLoop.open()?
         defer macos.loop.MainLoop.close(move l)
         let fd = macos.lifecycle.Lifecycle.observe(l)?
         macos.fake.Control.lifecycle(.DidWake)
         assert macos.loop.MainLoop.next(l, .None)? == .Some(.Ready(fd))
         assert macos.lifecycle.Lifecycle.drain(l) == [.DidWake]
-        let s = skylight_wm.Surfaces.create(macos.Size { width: 8.0, height: 8.0 })?
-        defer skylight_wm.Surfaces.release(move s)
-        skylight_wm.Surfaces.add_spaces(s, [skylight.types.SpaceId { value: 3 }])?
-        skylight_wm.Surfaces.commit([.OrderWindow(s.id(), .Below, 42)])?
-        let c = skylight_wm.Surfaces.context(s)?
+        let s = skylight.surfaces.Surfaces.create(macos.Size { width: 8.0, height: 8.0 })?
+        defer skylight.surfaces.Surfaces.release(move s)
+        skylight.surfaces.Surfaces.add_spaces(s, [skylight.types.SpaceId { value: 3 }])?
+        skylight.surfaces.Surfaces.commit([.OrderWindow(s.id(), .Below, 42)])?
+        let c = skylight.surfaces.Surfaces.context(s)?
         defer macos.graphics.Context.close(move c)
         c.fill_ring(macos.Rect { x: 0.0, y: 0.0, width: 8.0, height: 8.0 },
             macos.Rect { x: 2.0, y: 2.0, width: 4.0, height: 4.0 }, .Square,
@@ -402,12 +406,9 @@ test "external lifecycle and fake border context" {
     }
 }
 EOF
-# Blood requires explicit local access for sibling dependencies of a file:// package.
-export BLOOD_PKG_ALLOW_LOCAL=1
 "$blood" pkg add "file://$root" --name=macos --path=pkg/macos --rev="$rev" \
   --allow-ffi --allow-callback stark_macos_app_changed --allow-callback stark_macos_layout_changed --allow-callback stark_macos_ready --allow-callback stark_macos_tap
 "$blood" pkg add "file://$root" --name=skylight --path=pkg/skylight --rev="$rev" --allow-ffi
-"$blood" pkg add "file://$root" --name=skylight_wm --path=pkg/skylight_wm --rev="$rev" --allow-ffi
 "$blood" pkg lock
 "$blood" check
 "$blood" test

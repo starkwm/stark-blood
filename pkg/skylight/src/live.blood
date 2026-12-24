@@ -1,4 +1,4 @@
 namespace skylight
 
 /// The live SkyLight bundle. Provide it in `main` beside `std.sys.Host`.
-pub bundle Live = { skylight.system.Sys, skylight.system.Loader.Live, skylight.system.Backend.Live, skylight.spaces.Spaces.Live }
+pub bundle Live = { skylight.system.Sys, skylight.system.Loader.Live, skylight.system.Backend.Live, skylight.spaces.Spaces.Live, skylight.server.Sys, skylight.server.Server }

@@ -1,4 +1,5 @@
-namespace skylight_wm
+/// WindowServer notifications.
+namespace skylight.events
 
 @derive(Copy, Eq, Show)
 pub enum Kind { Refresh, Created, Changed, Moved, Resized, Hidden, RemovedFromSpace, Closed, Focus, Spaces, MissionControl }
@@ -33,7 +34,7 @@ pub fn WindowEvent.decode(code: u32, bytes: [u8]) -> Option<WindowEvent> {
 }
 
 pub service Events {
-    fn start() fails { Error }
+    fn start() fails { skylight.windows.Error }
     fn poll_fd() -> i32
     fn drain_events() -> Vec<WindowEvent>
     fn stop()

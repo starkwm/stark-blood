@@ -1,0 +1,32 @@
+/// Window queries and values from the WindowServer.
+namespace skylight.windows
+
+/// Errors shared by window queries, event streams and surfaces.
+@derive(Copy, Eq, Show)
+pub enum Error { Query, Subscription, Registration, Surface, Transaction }
+
+@derive(Copy, Eq, Show)
+pub struct Owner { pub connection: i32, pub pid: i32 }
+
+@derive(Eq, Show)
+pub struct Window {
+    pub id: u32
+    pub owner: Owner
+    pub frame: macos.Rect
+    pub parent: u32 = 0
+    pub tags: u64 = 0
+    pub attributes: u64 = 0
+    pub level: i32 = 0
+    pub sublevel: i32 = 0
+    pub ordered: bool = true
+    pub radius: f64 = 9.0
+}
+
+pub service Windows {
+    fn windows(spaces: Vec<skylight.types.SpaceId>) -> Vec<Window> fails { Error }
+    fn snapshot(id: u32) -> Option<Window> fails { Error }
+    fn bounds(id: u32) -> Option<macos.Rect>
+    fn owner(id: u32) -> Option<Owner>
+    fn exists(id: u32) -> bool
+    fn subscribe(ids: Vec<u32>) fails { Error }
+}

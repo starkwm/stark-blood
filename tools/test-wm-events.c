@@ -1,5 +1,5 @@
 // Exercise the actual private callbacks without opening SkyLight or exporting test hooks.
-#include "../pkg/skylight_wm/src/skylight_wm_shim.c"
+#include "../pkg/skylight/src/skylight_wm_shim.c"
 #include <assert.h>
 
 static int subscriptions;

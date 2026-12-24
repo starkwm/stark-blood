@@ -39,6 +39,6 @@ The [`debounce` example's tests](../examples/debounce/src/main_tests.blood) use 
 [fake WindowServer](skylight-wm.md) tracks surface state and transaction history.
 `make test` also runs a native callback test with stub registration functions.
 
-On a logged-in desktop, run `env STARK_WM_LIVE=1 blood test pkg/skylight_wm/src/live_tests.blood`
+On a logged-in desktop, run `env STARK_WM_LIVE=1 blood test pkg/skylight/src/server_live_tests.blood`
 to register notifications, enumerate windows and exercise one temporary offscreen surface.
 The test keeps the surface ordered out and releases it before returning.

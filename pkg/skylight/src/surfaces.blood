@@ -1,0 +1,42 @@
+/// Border surfaces and atomic window transactions.
+namespace skylight.surfaces
+
+pub linear struct Surface { priv value: u32 }
+
+pub fn Surface.id(s: Surface) -> u32 { s.value }
+
+fn surface(id: u32) -> Surface { Surface { value: id } }
+fn consume(move s: Surface) -> u32 {
+    let Surface { value } = move s
+    value
+}
+
+fn initial_frame(size: macos.Size) -> macos.Rect {
+    macos.Rect { x: -10000.0, y: -10000.0, width: size.width, height: size.height }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Order { Below, Out, Above }
+
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Move(u32, macos.Point)
+    SetLevel(u32, i32)
+    SetSublevel(u32, i32)
+    OrderWindow(u32, Order, u32)
+}
+
+pub service Surfaces {
+    fn create(size: macos.Size) -> Surface fails { skylight.windows.Error }
+    fn shape(s: Surface, frame: macos.Rect) fails { skylight.windows.Error }
+    fn resolution(s: Surface, scale: f64)
+    fn opacity(s: Surface, opaque: bool)
+    fn tags(s: Surface, set: u64, clear: u64)
+    fn shadow(s: Surface, density: f64) fails { skylight.windows.Error }
+    fn add_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight.windows.Error }
+    fn remove_spaces(s: Surface, spaces: Vec<skylight.types.SpaceId>) fails { skylight.windows.Error }
+    fn context(s: Surface) -> macos.graphics.Context fails { macos.graphics.Error }
+    fn flush(s: Surface)
+    fn release(move s: Surface)
+    fn commit(changes: Vec<Change>) fails { skylight.windows.Error }
+}

@@ -2,7 +2,7 @@
 
 [Documentation index](index.md)
 
-`macos.graphics.CG` is included in `macos.Live` and `skylight_wm.fake.Fake`.
+`macos.graphics.CG` is included in `macos.Live` and `skylight.fake.WindowServer`.
 Provide it alone for headless bitmap tests. Every successful creation transfers
 one linear context to the caller. Close it before releasing its backing window.
 

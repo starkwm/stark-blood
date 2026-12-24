@@ -27,9 +27,9 @@ Provide `ipc.Live` in `main` beside `std.sys.Host` for the live control socket l
 
 Provide `skylight.Live` in `main` for live WindowServer Space queries, or `skylight.fake.Spaces` in a test. Functions that need `skylight.spaces.Spaces` work with either.
 
-`macos.system`, `configuration.system`, `ipc.posix`, and `skylight.system` are there for the live layers to use. Do not call them directly.
+`macos.system`, `configuration.system`, `ipc.posix`, `skylight.system` and `skylight.server` are there for the live layers to use. Do not call them directly.
 
-Provide `skylight_wm.Live` for window management or `skylight_wm.fake.Fake` for in-memory tests. Both use the geometry and drawing types in `macos` and Space IDs in `skylight`.
+`skylight.Live` also covers window management. Provide `skylight.fake.WindowServer` for in-memory tests of it. Both use the geometry and drawing types in `macos`.
 
 ## Memory safety
 

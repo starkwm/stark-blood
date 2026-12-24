@@ -1,0 +1,83 @@
+namespace skylight.fake
+
+test "space queries deduplicate windows and event batches survive until drained" {
+    provide { WindowServer, macos.fake.Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        let a = skylight.types.SpaceId { value: 3 }
+        let b = skylight.types.SpaceId { value: 4 }
+        let owner = skylight.windows.Owner { connection: 2, pid: 55 }
+        let frame = macos.Rect { x: 20.0, y: 12.0, width: 30.0, height: 20.0 }
+        let w = skylight.windows.Window { id: 45, owner, frame, tags: 8, level: 2, sublevel: -1 }
+        WindowControl.set_window(w, [a, b])
+        WindowControl.set_window(skylight.windows.Window { id: 50, owner, frame }, [b])
+        assert skylight.windows.Windows.windows([a])? == [w.clone()]
+        assert skylight.windows.Windows.windows([a, b])?.len() == 2
+        assert skylight.windows.Windows.snapshot(45)? == .Some(w.clone())
+        assert skylight.windows.Windows.bounds(45) == .Some(frame)
+        assert skylight.windows.Windows.owner(45) == .Some(owner)
+        skylight.events.Events.start()?
+        let fd = skylight.events.Events.poll_fd()
+        macos.loop.MainLoop.watch(l, fd)?
+        skylight.windows.Windows.subscribe([45])?
+        assert WindowControl.subscriptions() == [45]
+        let e = skylight.events.WindowEvent { code: 806, window_id: 45 }
+        WindowControl.emit(e)
+        WindowControl.emit(e)
+        macos.fake.Control.ready(fd)
+        assert macos.loop.MainLoop.next(l, .None)? == .Some(.Ready(fd))
+        assert skylight.events.Events.drain_events() == [e, e]
+        assert skylight.events.Events.drain_events().is_empty()
+        WindowControl.emit(e)
+        macos.loop.MainLoop.unwatch(l, fd)
+        skylight.events.Events.stop()
+        assert skylight.events.Events.poll_fd() == -1
+        assert skylight.events.Events.drain_events().is_empty()
+        WindowControl.remove_window(45)
+        assert !skylight.windows.Windows.exists(45)
+    }
+}
+
+test "surface preparation, failed and successful transactions, hiding and release" {
+    provide { WindowServer } {
+        let a = skylight.types.SpaceId { value: 3 }
+        let b = skylight.types.SpaceId { value: 4 }
+        let frame = macos.Rect { x: -1.0, y: 2.0, width: 10.0, height: 5.0 }
+        let s = skylight.surfaces.Surfaces.create(frame.size())?
+        let id = s.id()
+        {
+            defer skylight.surfaces.Surfaces.release(move s)
+            skylight.surfaces.Surfaces.shape(s, frame)?
+            skylight.surfaces.Surfaces.resolution(s, 2.0)
+            skylight.surfaces.Surfaces.opacity(s, false)
+            skylight.surfaces.Surfaces.tags(s, 2050, 2048)
+            skylight.surfaces.Surfaces.shadow(s, 0.0)?
+            skylight.surfaces.Surfaces.add_spaces(s, [a, b, a])?
+            skylight.surfaces.Surfaces.remove_spaces(s, [a])?
+            let ctx = skylight.surfaces.Surfaces.context(s)?
+            defer macos.graphics.Context.close(move ctx)
+            assert ctx.bytes().len() == 20 * 10 * 4
+            skylight.surfaces.Surfaces.flush(s)
+            let changes: Vec<skylight.surfaces.Change> = [.Move(id, macos.Point { x: 8.0, y: 9.0 }), .SetLevel(id, 3),
+                .SetSublevel(id, -1), .OrderWindow(id, .Below, 45)]
+            WindowControl.set_error(.Some(.Transaction))
+            assert (try skylight.surfaces.Surfaces.commit(changes)).is_err()
+            assert skylight.windows.Windows.bounds(id) == .Some(frame)
+            assert WindowControl.commits().is_empty()
+            WindowControl.set_error(.None)
+            skylight.surfaces.Surfaces.commit(changes)?
+            assert WindowControl.commits() == [changes]
+            let .Some(r) = WindowControl.record(id) else { fail skylight.windows.Error.Surface }
+            assert r.window.ordered && r.order == .Below && r.relative == 45
+            assert r.window.frame.x == 8.0 && r.window.frame.y == 9.0
+            assert r.window.level == 3 && r.window.sublevel == -1
+            assert r.spaces == [b] && r.window.tags == 2
+            assert !r.opaque && r.shadow == 0.0 && r.flushes == 1 && r.contexts == 1
+            skylight.surfaces.Surfaces.commit([.OrderWindow(id, .Out, 45)])?
+            let .Some(hidden) = skylight.windows.Windows.snapshot(id)? else { fail skylight.windows.Error.Surface }
+            assert !hidden.ordered
+        }
+        assert !skylight.windows.Windows.exists(id)
+        assert WindowControl.released() == [id]
+    }
+}
