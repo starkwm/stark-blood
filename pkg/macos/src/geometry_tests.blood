@@ -1,0 +1,28 @@
+/// Tests geometry types and helpers.
+namespace macos
+
+test "rect accessors and validity check dimensions and finiteness" {
+    let r = Rect { x: -120.0, y: 40.0, width: 800.0, height: 600.0 }
+    assert r.origin() == Point { x: -120.0, y: 40.0 }
+    assert r.size() == Size { width: 800.0, height: 600.0 }
+    assert r.max_x() == 680.0
+    assert r.max_y() == 640.0
+    assert r.is_valid()
+
+    assert !(Rect { x: 0.0, y: 0.0, width: 0.0, height: 100.0 }).is_valid()
+    assert !(Rect { x: 0.0, y: 0.0, width: 100.0, height: -1.0 }).is_valid()
+    assert !(Rect { x: std.f64.NAN, y: 0.0, width: 100.0, height: 100.0 }).is_valid()
+    assert !(Rect { x: 0.0, y: std.f64.INFINITY, width: 100.0, height: 100.0 }).is_valid()
+}
+
+test "rect intersection requires positive overlap area" {
+    let main = Rect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let above = Rect { x: 0.0, y: -1080.0, width: 1920.0, height: 1080.0 }
+    let straddling = Rect { x: 100.0, y: -50.0, width: 400.0, height: 200.0 }
+    let invalid = Rect { x: 10.0, y: 10.0, width: 0.0, height: 100.0 }
+
+    assert !main.intersects(above)
+    assert main.intersects(straddling)
+    assert above.intersects(straddling)
+    assert !main.intersects(invalid)
+}

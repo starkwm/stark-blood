@@ -1,5 +1,29 @@
-/// A Mac for tests. One layer serves every service, so events arrive in the order they happen.
+/// A Mac for tests. One state serves every service, so events arrive in the order they happen.
 namespace macos.fake
+
+/// A fake window configured through `Control.set_window`.
+@derive(Copy, Eq, Show)
+pub struct WindowSpec {
+    pub id: u32
+    pub pid: i32
+    pub frame: macos.Rect
+    pub layer: i32 = 0
+    pub is_on_screen: bool = true
+    pub is_desktop: bool = false
+    pub is_minimized: bool = false
+    pub is_fullscreen: bool = false
+    pub is_movable: bool = true
+    /// When true, `Accessibility.move_window` returns `false` and leaves the frame unchanged.
+    pub refuse_move: bool = false
+}
+
+/// One accepted `Accessibility.move_window` call recorded by the fake Mac.
+@derive(Copy, Eq, Show)
+pub struct WindowMove { pub pid: i32, pub id: u32, pub point: macos.Point }
+
+/// One accepted `Accessibility.raise_window` call recorded by the fake Mac.
+@derive(Copy, Eq, Show)
+pub struct WindowRaise { pub pid: i32, pub id: u32 }
 
 /// What a test does to the fake Mac.
 pub service Control {
@@ -18,10 +42,31 @@ pub service Control {
     fn set_layout(move layout: macos.keyboard.Layout)
     /// Moves time forward and fires the timers that are due.
     fn advance(ns: u64)
+    /// Replaces the active displays with `frames`, assigning display ids `1, 2, ...` and scale `1.0`.
+    fn set_displays(frames: Vec<macos.Rect>)
+    /// Sets the backing scale factor for `display_id`, if present.
+    fn set_display_scale(display_id: u32, scale: f64)
+    /// Adds a fake window or updates the existing window with the same `id` in place.
+    fn set_window(window: WindowSpec)
+    /// Removes the fake window with `id` and clears focus if it was focused.
+    fn remove_window(id: u32)
+    /// Sets the focused window id reported by `Accessibility.focused_window_id`.
+    fn set_focused_window(id: Option<u32>)
+    /// Accepted `Accessibility.move_window` calls, in order.
+    fn moves() -> Vec<WindowMove>
+    /// Accepted `Accessibility.raise_window` calls, in order.
+    fn raises() -> Vec<WindowRaise>
+    /// Accepted `Apps.activate` pids requested by the program under test, in order.
+    fn activations() -> Vec<i32>
+    /// Clears recorded moves, raises and activations.
+    fn clear_history()
 }
 
 @derive(Copy)
 priv struct Timer { id: u64, due: u64 }
+
+@derive(Copy)
+priv struct FakeDisplay { id: u32, frame: macos.Rect, scale: f64 }
 
 priv struct State {
     is_open: bool = false
@@ -36,6 +81,12 @@ priv struct State {
     timers: Vec<Timer> = []
     now: u64 = 0
     layout: macos.keyboard.Layout = us_layout()
+    displays: Vec<FakeDisplay> = []
+    windows: Vec<WindowSpec> = []
+    focused_window: Option<u32> = .None
+    moves: Vec<WindowMove> = []
+    raises: Vec<WindowRaise> = []
+    activations: Vec<i32> = []
 }
 
 /// The character each key types on a US layout, in key code order. Spaces are other keys.
@@ -85,11 +136,30 @@ priv fn activate_in(mut s: State, app: macos.apps.App) {
     if is_new { s.events.push(.App(.Launched(app.clone()))) }
 }
 
+priv fn app_activate_in(mut s: State, pid: i32) -> bool {
+    let found: Option<macos.apps.App> = .None
+    for app in s.apps { if app.pid == pid { found = .Some(app.clone()) } }
+    let .Some(app) = found else { return false }
+    s.front = .Some(app.clone())
+    s.activations.push(pid)
+    if s.observing { s.events.push(.App(.Activated(app.clone()))) }
+    true
+}
+
+priv fn is_running_in(s: State, pid: i32) -> bool {
+    for app in s.apps { if app.pid == pid { return true } }
+    false
+}
+
 priv fn quit_in(mut s: State, pid: i32) {
     let gone: Option<macos.apps.App> = .None
     for app in s.apps { if app.pid == pid { gone = .Some(app.clone()) } }
     let .Some(app) = gone else { return }
     s.apps.retain { a => a.pid != pid }
+    if s.focused_window is .Some(fid) {
+        for w in s.windows { if w.id == fid && w.pid == pid { s.focused_window = .None } }
+    }
+    s.windows.retain { w => w.pid != pid }
     let was_front = if s.front is .Some(f) { f.pid == pid } else { false }
     if was_front { s.front = .None }
     if s.observing { s.events.push(.App(.Quit(app.clone()))) }
@@ -132,7 +202,130 @@ priv fn advance_in(mut s: State, ns: u64) {
     }
 }
 
-pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, macos.keyboard.Keyboard, Control {
+priv fn set_displays_in(mut s: State, frames: Vec<macos.Rect>) {
+    s.displays.clear()
+    for i in 0..frames.len() {
+        s.displays.push(FakeDisplay { id: (i + 1).to_u32(), frame: frames[i], scale: 1.0 })
+    }
+}
+
+priv fn set_display_scale_in(mut s: State, display_id: u32, scale: f64) {
+    for d in mut s.displays {
+        if d.id == display_id { d.scale = scale }
+    }
+}
+
+priv fn display_for_rect_in(s: State, rect: macos.Rect) -> Option<u32> {
+    if !rect.is_valid() { return .None }
+    for d in s.displays {
+        if rect.intersects(d.frame) { return .Some(d.id) }
+    }
+    .None
+}
+
+priv fn backing_scale_in(s: State, display_id: u32) -> f64 {
+    for d in s.displays {
+        if d.id == display_id { return d.scale }
+    }
+    1.0
+}
+
+priv fn set_window_in(mut s: State, window: WindowSpec) {
+    for w in mut s.windows {
+        if w.id == window.id {
+            w = window
+            return
+        }
+    }
+    s.windows.push(window)
+}
+
+priv fn remove_window_in(mut s: State, id: u32) {
+    s.windows.retain { w => w.id != id }
+    if s.focused_window == .Some(id) { s.focused_window = .None }
+}
+
+priv fn window_list_in(s: State, on_screen_only: bool, exclude_desktop: bool) -> Option<Vec<macos.windows.WindowInfo>> {
+    let result: Vec<macos.windows.WindowInfo> = []
+    for w in s.windows {
+        if on_screen_only && !w.is_on_screen { continue }
+        if exclude_desktop && w.is_desktop { continue }
+        result.push(macos.windows.WindowInfo { id: w.id, pid: w.pid, layer: w.layer })
+    }
+    .Some(result)
+}
+
+priv fn app_windows_in(s: State, pid: i32) -> Vec<macos.ax.Window> {
+    if !s.allowed { return [] }
+    let result: Vec<macos.ax.Window> = []
+    for w in s.windows {
+        if w.pid != pid || !w.is_movable || !w.frame.is_valid() { continue }
+        result.push(macos.ax.Window {
+            id: w.id
+            pid: w.pid
+            frame: w.frame
+            is_minimized: w.is_minimized
+            is_fullscreen: w.is_fullscreen
+        })
+    }
+    result
+}
+
+priv fn window_frame_in(s: State, pid: i32, id: u32) -> Option<macos.Rect> {
+    if !s.allowed { return .None }
+    for w in s.windows {
+        if w.pid == pid && w.id == id {
+            return if w.frame.is_valid() { .Some(w.frame) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn move_window_in(mut s: State, pid: i32, id: u32, point: macos.Point) -> bool {
+    if !s.allowed || !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) { return false }
+    for w in mut s.windows {
+        if w.pid == pid && w.id == id {
+            if !w.is_movable || w.refuse_move { return false }
+            w.frame = macos.Rect { x: point.x, y: point.y, width: w.frame.width, height: w.frame.height }
+            s.moves.push(WindowMove { pid, id, point })
+            return true
+        }
+    }
+    false
+}
+
+priv fn raise_window_in(mut s: State, pid: i32, id: u32) -> bool {
+    if !s.allowed { return false }
+    for w in s.windows {
+        if w.pid == pid && w.id == id {
+            s.raises.push(WindowRaise { pid, id })
+            return true
+        }
+    }
+    false
+}
+
+/// Bridges `macos.apps.Apps` onto the shared `MacCore` state so `Apps.activate(pid)` and
+/// `Control.activate(app)` can share a name without colliding in one layer.
+priv service AppStore {
+    fn apps_running() -> Vec<macos.apps.App>
+    fn apps_frontmost() -> Option<macos.apps.App>
+    fn apps_is_running(pid: i32) -> bool
+    fn apps_activate(pid: i32) -> bool
+    fn apps_observe(l: macos.loop.Loop)
+    fn apps_unobserve(l: macos.loop.Loop)
+}
+
+priv layer MacCore:
+    macos.loop.MainLoop,
+    macos.hotkeys.HotKeys,
+    macos.keyboard.Keyboard,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    Control,
+    AppStore
+{
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
     fn open() -> macos.loop.Loop fails { macos.loop.Error } {
         if state.with_mutex({ mut s => std.mem.replace(mut s.is_open, true) }) { fail .AlreadyOpen }
@@ -174,13 +367,15 @@ pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, maco
         let _ = l.id
         state.with_mutex { mut s => s.bindings = .None }
     }
-    fn running() -> Vec<macos.apps.App> { state.with_mutex { mut s => s.apps.clone() } }
-    fn frontmost() -> Option<macos.apps.App> { state.with_mutex { mut s => s.front.clone() } }
-    fn observe(l: macos.loop.Loop) {
+    fn apps_running() -> Vec<macos.apps.App> { state.with_mutex { mut s => s.apps.clone() } }
+    fn apps_frontmost() -> Option<macos.apps.App> { state.with_mutex { mut s => s.front.clone() } }
+    fn apps_is_running(pid: i32) -> bool { state.with_mutex { mut s => is_running_in(s, pid) } }
+    fn apps_activate(pid: i32) -> bool { state.with_mutex { mut s => app_activate_in(mut s, pid) } }
+    fn apps_observe(l: macos.loop.Loop) {
         let _ = l.id
         state.with_mutex { mut s => s.observing = true }
     }
-    fn unobserve(l: macos.loop.Loop) {
+    fn apps_unobserve(l: macos.loop.Loop) {
         let _ = l.id
         state.with_mutex { mut s => s.observing = false }
     }
@@ -193,6 +388,34 @@ pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, maco
         let _ = l.id
         state.with_mutex { mut s => s.observing_layout = false }
     }
+    fn screen_frames() -> Vec<macos.Rect> {
+        state.with_mutex { mut s => [d.frame for d in s.displays] }
+    }
+    fn display_for_rect(rect: macos.Rect) -> Option<u32> {
+        state.with_mutex { mut s => display_for_rect_in(s, rect) }
+    }
+    fn backing_scale(display_id: u32) -> f64 {
+        state.with_mutex { mut s => backing_scale_in(s, display_id) }
+    }
+    fn window_list(on_screen_only: bool, exclude_desktop: bool) -> Option<Vec<macos.windows.WindowInfo>> {
+        state.with_mutex { mut s => window_list_in(s, on_screen_only, exclude_desktop) }
+    }
+    fn is_trusted(_prompt: bool) -> bool { state.with_mutex { mut s => s.allowed } }
+    fn focused_window_id() -> Option<u32> {
+        state.with_mutex { mut s => if s.allowed { s.focused_window } else { .None } }
+    }
+    fn app_windows(pid: i32) -> Vec<macos.ax.Window> {
+        state.with_mutex { mut s => app_windows_in(s, pid) }
+    }
+    fn window_frame(pid: i32, id: u32) -> Option<macos.Rect> {
+        state.with_mutex { mut s => window_frame_in(s, pid, id) }
+    }
+    fn move_window(pid: i32, id: u32, point: macos.Point) -> bool {
+        state.with_mutex { mut s => move_window_in(mut s, pid, id, point) }
+    }
+    fn raise_window(pid: i32, id: u32) -> bool {
+        state.with_mutex { mut s => raise_window_in(mut s, pid, id) }
+    }
     fn set_layout(move layout: macos.keyboard.Layout) { state.with_mutex { mut s => set_layout_in(mut s, move layout) } }
     fn press(chord: macos.hotkeys.Chord) -> macos.hotkeys.Delivery { state.with_mutex { mut s => press_in(mut s, chord) } }
     fn activate(app: macos.apps.App) { state.with_mutex { mut s => activate_in(mut s, app) } }
@@ -201,4 +424,31 @@ pub layer Mac: macos.loop.MainLoop, macos.hotkeys.HotKeys, macos.apps.Apps, maco
     fn interrupt() { state.with_mutex { mut s => if s.bindings is .Some(_) { s.events.push(.HotkeysRestarted) } } }
     fn ready(fd: i32) { state.with_mutex { mut s => if s.watched.contains(fd) { s.events.push(.Ready(fd)) } } }
     fn advance(ns: u64) { state.with_mutex { mut s => advance_in(mut s, ns) } }
+    fn set_displays(frames: Vec<macos.Rect>) { state.with_mutex { mut s => set_displays_in(mut s, frames) } }
+    fn set_display_scale(display_id: u32, scale: f64) { state.with_mutex { mut s => set_display_scale_in(mut s, display_id, scale) } }
+    fn set_window(window: WindowSpec) { state.with_mutex { mut s => set_window_in(mut s, window) } }
+    fn remove_window(id: u32) { state.with_mutex { mut s => remove_window_in(mut s, id) } }
+    fn set_focused_window(id: Option<u32>) { state.with_mutex { mut s => s.focused_window = id } }
+    fn moves() -> Vec<WindowMove> { state.with_mutex { mut s => s.moves.clone() } }
+    fn raises() -> Vec<WindowRaise> { state.with_mutex { mut s => s.raises.clone() } }
+    fn activations() -> Vec<i32> { state.with_mutex { mut s => s.activations.clone() } }
+    fn clear_history() {
+        state.with_mutex { mut s =>
+            s.moves.clear()
+            s.raises.clear()
+            s.activations.clear()
+        }
+    }
 }
+
+priv layer FakeApps: macos.apps.Apps needs { AppStore } {
+    fn running() -> Vec<macos.apps.App> { AppStore.apps_running() }
+    fn frontmost() -> Option<macos.apps.App> { AppStore.apps_frontmost() }
+    fn is_running(pid: i32) -> bool { AppStore.apps_is_running(pid) }
+    fn activate(pid: i32) -> bool { AppStore.apps_activate(pid) }
+    fn observe(l: macos.loop.Loop) { AppStore.apps_observe(l) }
+    fn unobserve(l: macos.loop.Loop) { AppStore.apps_unobserve(l) }
+}
+
+/// Every fake layer, sharing one in-memory Mac.
+pub bundle Mac = { MacCore, FakeApps }

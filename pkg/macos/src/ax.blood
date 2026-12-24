@@ -1,0 +1,28 @@
+/// macOS Accessibility window inspection and control.
+namespace macos.ax
+
+/// Snapshot of a movable top-level Accessibility window.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub id: u32
+    pub pid: i32
+    pub frame: macos.Rect
+    pub is_minimized: bool = false
+    pub is_fullscreen: bool = false
+}
+
+pub service Accessibility {
+    /// Whether this process has Accessibility permission. Pass `true` to ask macOS to show the
+    /// permission prompt when untrusted.
+    fn is_trusted(prompt: bool) -> bool
+    /// The CoreGraphics window identifier of the frontmost application's focused window.
+    fn focused_window_id() -> Option<u32>
+    /// Movable top-level windows belonging to `pid`.
+    fn app_windows(pid: i32) -> Vec<Window>
+    /// Reads the current frame of window `id` owned by `pid`.
+    fn window_frame(pid: i32, id: u32) -> Option<macos.Rect>
+    /// Moves window `id` owned by `pid` to `point`. Returns whether Accessibility accepted the write.
+    fn move_window(pid: i32, id: u32, point: macos.Point) -> bool
+    /// Raises window `id` owned by `pid`. Returns whether Accessibility accepted the action.
+    fn raise_window(pid: i32, id: u32) -> bool
+}

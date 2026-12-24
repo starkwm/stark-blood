@@ -5,7 +5,10 @@
 - [Main loop](loop.md): events, timers, watching descriptors, and errors.
 - [Hotkeys](hotkeys.md): bindings, permission, and limits.
 - [Key names](keyboard.md): naming keys and following the keyboard layout.
-- [Applications](apps.md): running applications and their changes.
+- [Applications](apps.md): running applications, activation, and changes.
+- [Displays](displays.md): active screen geometry and backing scale factors.
+- [Windows](windows.md): CoreGraphics window-list queries in z-order.
+- [Accessibility](accessibility.md): inspecting, moving, and raising application windows.
 - [Testing](testing.md): the fake Mac.
 - [Configuration](configuration.md): JSONC normalization, `kqueue` file watching, and the fake watcher.
 - [Control IPC](ipc.md): Unix-domain control socket client, poll-driven server, wire messages, and fake bus.
@@ -13,7 +16,7 @@
 
 ## Layers
 
-Provide `macos.Live` in `main` for every live macOS layer, or `macos.fake.Mac` in a test. Functions that need `MainLoop`, `HotKeys`, `Apps` or `Keyboard` work with either.
+Provide `macos.Live` in `main` for every live macOS layer, or `macos.fake.Mac` in a test. Functions that need `MainLoop`, `HotKeys`, `Apps`, `Keyboard`, `Displays`, `Windows` or `Accessibility` work with either.
 
 Provide `configuration.Live` in `main` beside `std.sys.Host` for the live file watcher, or `configuration.fake.Watcher` in a test. `configuration.jsonc` needs no layer.
 

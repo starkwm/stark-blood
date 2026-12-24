@@ -39,3 +39,16 @@ test "observing starts once, and closing the loop stops it and frees waiting cha
         macos.loop.state_free(state)
     }
 }
+
+test "is_running and activate reject invalid pids and recognize this process once registered" {
+    provide { macos.system.Mac, Apps.Live, Process } {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        let _ = macos.system.Mac.send(macos.system.Mac.class(c"NSApplication"), macos.system.Mac.selector(c"sharedApplication"))
+        assert Apps.is_running(Process.getpid())
+        assert !Apps.is_running(0)
+        assert !Apps.is_running(-1)
+        assert !Apps.activate(0)
+        assert !Apps.activate(-1)
+    }
+}

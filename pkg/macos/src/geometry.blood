@@ -1,0 +1,30 @@
+/// Display and window geometry in macOS top-left main-display coordinates.
+namespace macos
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: f64, pub height: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+pub fn Rect.origin(r: Rect) -> Point { Point { x: r.x, y: r.y } }
+
+pub fn Rect.size(r: Rect) -> Size { Size { width: r.width, height: r.height } }
+
+pub fn Rect.max_x(r: Rect) -> f64 { r.x + r.width }
+
+pub fn Rect.max_y(r: Rect) -> f64 { r.y + r.height }
+
+/// Whether all coordinates are finite and both dimensions are positive.
+pub fn Rect.is_valid(r: Rect) -> bool {
+    std.f64.is_finite(r.x) && std.f64.is_finite(r.y) && std.f64.is_finite(r.width) && std.f64.is_finite(r.height)
+        && r.width > 0.0 && r.height > 0.0
+}
+
+/// Whether two rectangles overlap with positive area.
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    a.is_valid() && b.is_valid() && a.x < b.max_x() && a.max_x() > b.x && a.y < b.max_y() && a.max_y() > b.y
+}

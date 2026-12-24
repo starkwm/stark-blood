@@ -7,13 +7,25 @@ Package {
         symbols: [
             "stark_macos_*",
             "AXIsProcessTrusted",
+            "AXIsProcessTrustedWithOptions",
+            "AXUIElement*",
+            "AXValue*",
+            "kAXTrustedCheckOptionPrompt",
             "LMGetKbdType",
             "TIS*",
             "UCKeyTranslate",
             "kTIS*",
             "CF*",
-            "CGEvent*",
+            "kCFBooleanTrue",
             "kCFRunLoopDefaultMode",
+            "kCFTypeDictionaryKeyCallBacks",
+            "kCFTypeDictionaryValueCallBacks",
+            "CGDisplay*",
+            "CGEvent*",
+            "CGGetActiveDisplayList",
+            "CGGetDisplaysWithRect",
+            "CGWindowListCopyWindowInfo",
+            "kCGWindow*",
             "class_*",
             "getpid",
             "object_*",
@@ -30,6 +42,9 @@ Package {
             "pthread_main_np",
             "write",
         ]
-        macos: Link { frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreFoundation", "CoreGraphics"] }
+        macos: Link {
+            c_sources: ["src/ax_shim.c"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreFoundation", "CoreGraphics"]
+        }
     }
 }

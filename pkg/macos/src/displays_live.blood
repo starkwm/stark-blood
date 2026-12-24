@@ -1,0 +1,52 @@
+/// The live display layer backed by CoreGraphics.
+namespace macos.displays
+
+priv fn read_screen_frames() -> Vec<macos.Rect> needs { macos.system.Mac } {
+    let count: u32 = 0
+    if macos.system.Mac.active_displays(0, 0, mut count) != 0 || count == 0 { return [] }
+    let buffer = macos.system.Mac.calloc(count.to_u64(), 4)
+    if buffer == 0 { return [] }
+    defer macos.system.Mac.free(buffer)
+    let actual: u32 = 0
+    if macos.system.Mac.active_displays(count, buffer, mut actual) != 0 { return [] }
+    let total = if actual < count { actual } else { count }
+    let frames: Vec<macos.Rect> = []
+    for i in 0..total.to_u64() {
+        let id: u32 = 0
+        let _ = macos.system.Mac.load_u32(mut id, buffer + i * 4, 4)
+        let bounds = macos.system.Mac.display_bounds(id)
+        frames.push(macos.Rect { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height })
+    }
+    frames
+}
+
+priv fn find_display(rect: macos.Rect) -> Option<u32> needs { macos.system.Mac } {
+    if !std.f64.is_finite(rect.x) || !std.f64.is_finite(rect.y) || !std.f64.is_finite(rect.width) || !std.f64.is_finite(rect.height) {
+        return .None
+    }
+    let display: u32 = 0
+    let count: u32 = 0
+    let c_rect = macos.system.CRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    if macos.system.Mac.displays_with_rect(move c_rect, 1, mut display, mut count) == 0 && count > 0 && display != 0 {
+        .Some(display)
+    } else {
+        .None
+    }
+}
+
+priv fn read_backing_scale(display_id: u32) -> f64 needs { macos.system.Mac } {
+    if display_id == 0 { return 1.0 }
+    let mode = macos.system.Mac.display_copy_mode(display_id)
+    if mode == 0 { return 1.0 }
+    defer macos.system.Mac.display_mode_release(mode)
+    let pixels = macos.system.Mac.display_mode_pixel_width(mode)
+    let points = macos.system.Mac.display_mode_width(mode)
+    if pixels == 0 || points == 0 { return 1.0 }
+    pixels.to_f64() / points.to_f64()
+}
+
+pub layer Displays.Live: Displays needs { macos.system.Mac } {
+    fn screen_frames() -> Vec<macos.Rect> { read_screen_frames() }
+    fn display_for_rect(rect: macos.Rect) -> Option<u32> { find_display(rect) }
+    fn backing_scale(display_id: u32) -> f64 { read_backing_scale(display_id) }
+}

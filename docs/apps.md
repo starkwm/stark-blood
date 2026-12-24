@@ -10,6 +10,8 @@
 | --- | --- |
 | `running()` | Every running application, including those without a Dock icon. |
 | `frontmost()` | The application in front, if there is one. |
+| `is_running(pid)` | Whether an application with `pid` is currently running. |
+| `activate(pid)` | Requests that macOS bring the application with `pid` to the front. |
 | `observe(l)` | Sends launches, quits and switches to the loop. |
 | `unobserve(l)` | Stops sending them. Changes that are already waiting still arrive. |
 

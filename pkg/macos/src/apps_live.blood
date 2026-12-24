@@ -97,6 +97,25 @@ fn find_frontmost() -> Option<App> needs { macos.system.Mac } {
     .Some(describe(app))
 }
 
+priv fn running_app(pid: i32) -> u64 needs { macos.system.Mac } {
+    if pid <= 0 { return 0 }
+    macos.system.Mac.send_with_i32(
+        macos.system.Mac.class(c"NSRunningApplication"),
+        macos.system.Mac.selector(c"runningApplicationWithProcessIdentifier:"),
+        pid
+    )
+}
+
+priv fn check_running(pid: i32) -> bool needs { macos.system.Mac } {
+    running_app(pid) != 0
+}
+
+priv fn activate_pid(pid: i32) -> bool needs { macos.system.Mac } {
+    let app = running_app(pid)
+    if app == 0 { return false }
+    macos.system.Mac.send_bool_with_u64(app, macos.system.Mac.selector(c"activateWithOptions:"), 0) != 0
+}
+
 pub layer Apps.Live: Apps needs { macos.system.Mac } {
     fn running() -> Vec<App> {
         let pool = macos.system.Mac.pool_push()
@@ -107,6 +126,16 @@ pub layer Apps.Live: Apps needs { macos.system.Mac } {
         let pool = macos.system.Mac.pool_push()
         defer macos.system.Mac.pool_pop(pool)
         find_frontmost()
+    }
+    fn is_running(pid: i32) -> bool {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        check_running(pid)
+    }
+    fn activate(pid: i32) -> bool {
+        let pool = macos.system.Mac.pool_push()
+        defer macos.system.Mac.pool_pop(pool)
+        activate_pid(pid)
     }
     fn observe(l: macos.loop.Loop) fails { Error } {
         let pool = macos.system.Mac.pool_push()

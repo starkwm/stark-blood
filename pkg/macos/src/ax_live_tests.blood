@@ -1,0 +1,22 @@
+/// Tests the live Accessibility layer safely without prompting or needing Accessibility permission.
+namespace macos.ax
+
+test "private window lookup resolves dynamically and guards null" {
+    provide { macos.system.Mac } {
+        assert has_window_lookup()
+        let id: u32 = 0
+        assert macos.system.Mac.ax_window_id(0, mut id) != 0
+    }
+}
+
+test "accessibility trust and invalid-target calls behave safely without prompting" {
+    provide { macos.system.Mac, macos.hotkeys.HotKeys.Live, Accessibility.Live } {
+        assert Accessibility.is_trusted(false) == macos.hotkeys.HotKeys.permitted()
+        let _ = Accessibility.focused_window_id()
+        assert Accessibility.app_windows(0).is_empty()
+        assert Accessibility.app_windows(-1).is_empty()
+        assert Accessibility.window_frame(0, 0) is .None
+        assert !Accessibility.move_window(0, 0, macos.Point { x: 0.0, y: 0.0 })
+        assert !Accessibility.raise_window(0, 0)
+    }
+}
