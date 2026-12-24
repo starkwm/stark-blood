@@ -81,3 +81,31 @@ test "surface preparation, failed and successful transactions, hiding and releas
         assert WindowControl.released() == [id]
     }
 }
+
+test "window memberships are shared between Space and window queries" {
+    provide { WindowServer } {
+        let a = skylight.types.SpaceId { value: 3 }
+        let b = skylight.types.SpaceId { value: 4 }
+        let w = skylight.windows.Window { id: 45, owner: skylight.windows.Owner { connection: 2, pid: 55 }, frame: macos.Rect { x: 0.0, y: 0.0, width: 30.0, height: 20.0 } }
+        WindowControl.set_window(w, [a])
+        assert skylight.spaces.Spaces.space_ids(45)? == [a]
+
+        Control.set_window_spaces(45, [b])
+        assert skylight.windows.Windows.windows([a])?.is_empty()
+        assert skylight.windows.Windows.windows([b])? == [w.clone()]
+
+        WindowControl.remove_window(45)
+        assert skylight.spaces.Spaces.space_ids(45)?.is_empty()
+
+        let s = skylight.surfaces.Surfaces.create(macos.Size { width: 8.0, height: 8.0 })?
+        let id = s.id()
+        {
+            defer skylight.surfaces.Surfaces.release(move s)
+            skylight.surfaces.Surfaces.add_spaces(s, [a, b])?
+            assert skylight.spaces.Spaces.space_ids(id)? == [a, b]
+            skylight.surfaces.Surfaces.remove_spaces(s, [a])?
+            assert skylight.spaces.Spaces.space_ids(id)? == [b]
+        }
+        assert skylight.spaces.Spaces.space_ids(id)?.is_empty()
+    }
+}

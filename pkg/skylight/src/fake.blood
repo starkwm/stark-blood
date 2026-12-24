@@ -13,6 +13,8 @@ pub service Control {
     fn set_space_type(space: skylight.types.SpaceId, kind: skylight.types.SpaceType)
     /// Sets the Space memberships reported for `window_id` (deduplicated preserving order).
     fn set_window_spaces(window_id: u32, move spaces: Vec<skylight.types.SpaceId>)
+    /// Returns the memberships for `window_id` without failing on an injected error.
+    fn window_spaces(window_id: u32) -> Vec<skylight.types.SpaceId>
     /// Injects an error that subsequent `Spaces` queries fail with after argument validation.
     fn set_error(err: Option<skylight.error.Error>)
 }
@@ -103,6 +105,9 @@ pub layer Spaces: skylight.spaces.Spaces, Control {
     fn set_window_spaces(window_id: u32, move spaces: Vec<skylight.types.SpaceId>) {
         let unique = dedup_space_ids(spaces)
         state.with_mutex { mut s => s.window_spaces.insert(window_id, move unique) }
+    }
+    fn window_spaces(window_id: u32) -> Vec<skylight.types.SpaceId> {
+        state.with_mutex { mut s => s.window_spaces.lookup(window_id) ?? [] }
     }
     fn set_error(err: Option<skylight.error.Error>) {
         state.with_mutex { mut s => s.error = err.clone() }
