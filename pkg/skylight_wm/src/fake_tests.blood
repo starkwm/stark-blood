@@ -1,0 +1,83 @@
+namespace skylight_wm
+
+test "space queries deduplicate windows and event batches survive until drained" {
+    provide { skylight_wm.fake.Fake, macos.fake.Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        let a = skylight.types.SpaceId { value: 3 }
+        let b = skylight.types.SpaceId { value: 4 }
+        let owner = Owner { connection: 2, pid: 55 }
+        let frame = macos.Rect { x: 20.0, y: 12.0, width: 30.0, height: 20.0 }
+        let w = Window { id: 45, owner, frame, tags: 8, level: 2, sublevel: -1 }
+        skylight_wm.fake.Control.set_window(w, [a, b])
+        skylight_wm.fake.Control.set_window(Window { id: 50, owner, frame }, [b])
+        assert Windows.windows([a])? == [w.clone()]
+        assert Windows.windows([a, b])?.len() == 2
+        assert Windows.snapshot(45)? == .Some(w.clone())
+        assert Windows.bounds(45) == .Some(frame)
+        assert Windows.owner(45) == .Some(owner)
+        Events.start()?
+        let fd = Events.poll_fd()
+        macos.loop.MainLoop.watch(l, fd)?
+        Windows.subscribe([45])?
+        assert skylight_wm.fake.Control.subscriptions() == [45]
+        let e = WindowEvent { code: 806, window_id: 45 }
+        skylight_wm.fake.Control.emit(e)
+        skylight_wm.fake.Control.emit(e)
+        macos.fake.Control.ready(fd)
+        assert macos.loop.MainLoop.next(l, .None)? == .Some(.Ready(fd))
+        assert Events.drain_events() == [e, e]
+        assert Events.drain_events().is_empty()
+        skylight_wm.fake.Control.emit(e)
+        macos.loop.MainLoop.unwatch(l, fd)
+        Events.stop()
+        assert Events.poll_fd() == -1
+        assert Events.drain_events().is_empty()
+        skylight_wm.fake.Control.remove_window(45)
+        assert !Windows.exists(45)
+    }
+}
+
+test "surface preparation, failed and successful transactions, hiding and release" {
+    provide { skylight_wm.fake.Fake } {
+        let a = skylight.types.SpaceId { value: 3 }
+        let b = skylight.types.SpaceId { value: 4 }
+        let frame = macos.Rect { x: -1.0, y: 2.0, width: 10.0, height: 5.0 }
+        let s = Surfaces.create(frame.size())?
+        let id = s.id()
+        {
+            defer Surfaces.release(move s)
+            Surfaces.shape(s, frame)?
+            Surfaces.resolution(s, 2.0)
+            Surfaces.opacity(s, false)
+            Surfaces.tags(s, 2050, 2048)
+            Surfaces.shadow(s, 0.0)?
+            Surfaces.add_spaces(s, [a, b, a])?
+            Surfaces.remove_spaces(s, [a])?
+            let ctx = Surfaces.context(s)?
+            defer macos.graphics.Context.close(move ctx)
+            assert ctx.bytes().len() == 20 * 10 * 4
+            Surfaces.flush(s)
+            let changes: Vec<Change> = [.Move(id, macos.Point { x: 8.0, y: 9.0 }), .SetLevel(id, 3),
+                .SetSublevel(id, -1), .OrderWindow(id, .Below, 45)]
+            skylight_wm.fake.Control.set_error(.Some(.Transaction))
+            assert (try Surfaces.commit(changes)).is_err()
+            assert Windows.bounds(id) == .Some(frame)
+            assert skylight_wm.fake.Control.commits().is_empty()
+            skylight_wm.fake.Control.set_error(.None)
+            Surfaces.commit(changes)?
+            assert skylight_wm.fake.Control.commits() == [changes]
+            let .Some(r) = skylight_wm.fake.Control.record(id) else { fail Error.Surface }
+            assert r.window.ordered && r.order == .Below && r.relative == 45
+            assert r.window.frame.x == 8.0 && r.window.frame.y == 9.0
+            assert r.window.level == 3 && r.window.sublevel == -1
+            assert r.spaces == [b] && r.window.tags == 2
+            assert !r.opaque && r.shadow == 0.0 && r.flushes == 1 && r.contexts == 1
+            Surfaces.commit([.OrderWindow(id, .Out, 45)])?
+            let .Some(hidden) = Windows.snapshot(id)? else { fail Error.Surface }
+            assert !hidden.ordered
+        }
+        assert !Windows.exists(id)
+        assert skylight_wm.fake.Control.released() == [id]
+    }
+}

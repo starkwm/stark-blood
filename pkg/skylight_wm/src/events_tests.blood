@@ -1,0 +1,26 @@
+namespace skylight_wm
+
+test "decode unaligned IDs, truncated payloads, zero IDs and global events" {
+    let cases: Vec<(u32, Kind)> = [(804, .Closed), (806, .Moved), (807, .Resized), (808, .Changed),
+        (811, .Changed), (815, .Changed), (816, .Hidden), (1322, .Focus), (723, .Focus),
+        (1325, .Created), (1326, .RemovedFromSpace), (99, .Changed)]
+    let data: Vec<u8> = [255, 42, 1, 2, 128, 0, 0, 0, 0, 43, 1, 2, 128]
+    for (code, kind) in cases {
+        let long = code == 1325 || code == 1326
+        let end: u64 = if long { 13 } else { 5 }
+        assert WindowEvent.decode(code, data[1..end - 1]) is .None
+        let e = WindowEvent { code, window_id: if long { 0x8002012b } else { 0x8002012a } }
+        assert WindowEvent.decode(code, data[1..end]) == .Some(e)
+        assert e.kind() == kind
+    }
+    let empty: Vec<u8> = []
+    assert WindowEvent.decode(804, empty) is .None
+    assert WindowEvent.decode(804, data[5..9]) is .None
+    let globals: Vec<(u32, Kind)> = [(1204, .MissionControl), (1401, .Spaces), (1508, .Focus)]
+    for (code, kind) in globals {
+        let e = WindowEvent { code }
+        assert WindowEvent.decode(code, empty) == .Some(e)
+        assert WindowEvent.decode(code, data) == .Some(e)
+        assert e.kind() == kind
+    }
+}
