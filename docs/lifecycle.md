@@ -6,6 +6,7 @@ Provide `macos.Live` on the main thread. For an agent that must never take focus
 `macos.lifecycle.Lifecycle.prohibit_activation()` at startup and check its Boolean result.
 This initializes NSApplication and sets the process activation policy to prohibited.
 Keep using `MainLoop.next` without calling `NSApplication.run`.
+If you use [skylight_wm](skylight-wm.md) notifications, call `Events.start` first.
 
 ```rust
 let l = macos.loop.MainLoop.open()?

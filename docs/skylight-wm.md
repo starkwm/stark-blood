@@ -36,6 +36,12 @@ process the batch in order. Unwatch before stopping. Send an empty subscription
 to clear the tracked IDs. A stopped stream reports fd -1. Failed registration
 removes previously installed callbacks.
 
+Call `Events.start` before anything creates `NSApplication`, including
+[Lifecycle.prohibit_activation](lifecycle.md). SkyLight only runs callbacks while its
+event queue is drained. `Events.start` adds a run loop source that does this, but
+AppKit takes over the queue's port if `NSApplication` exists first, and then no
+notifications arrive.
+
 C callbacks copy the window ID from byte 8 for 1325 and 1326, otherwise byte 0.
 Mission Control (1204), Space changes (1401) and global focus (1508) carry ID 0.
 `WindowEvent.decode(code, bytes)` implements the same rules in Blood. Use
