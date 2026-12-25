@@ -61,6 +61,7 @@ test "fake bus fans out published events and cleans up disconnected subscribers"
                         ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
                             response: ipc.message.ControlResponse.with_value(.Str { value: "ready" })
                             keep_open: true
+                            after_flush: .Notify(id.raw)
                         })
                     } else {
                         ipc.service.ControlSocket.reply(sock, id, ipc.server.Reply {
@@ -92,7 +93,7 @@ test "fake bus fans out published events and cleans up disconnected subscribers"
         assert ipc.service.ControlSocket.subscriber_count(sock) == 1
 
         let closed_events = ipc.service.ControlSocket.poll(sock, .Some(0))?
-        assert closed_events == [.SubscriberClosed { id: ipc.server.RequestId { raw: sub1.raw } }]
+        assert closed_events == [.Flushed(sub1.raw), .Flushed(sub2.raw), .SubscriberClosed { id: ipc.server.RequestId { raw: sub1.raw } }]
 
         let update3 = ipc.message.ControlResponse.with_value(std.json.Value.from_u64(3))
         ipc.service.ControlSocket.publish(sock, update3)

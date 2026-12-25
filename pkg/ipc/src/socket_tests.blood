@@ -567,6 +567,35 @@ test "publish preserves order of large replies and stop flushes large reply befo
     }
 }
 
+test "partial writes restart the subscriber stall timeout" {
+    provide { std.sys.Host, ipc.posix.Posix } {
+        let dir = make_socket_dir("progress")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+        let server = Server.open(Config { path: path.clone(), write_timeout_ns: 1_000_000_000 })?
+        defer Server.close(move server)
+        let fd = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = std.sys.Net.send(fd, std.bytes.of_str("1\n"))?
+        let payload = repeat_byte_str("a", 800_000)
+        let _ = server.drain<i64, str>(err_string) { _ => Reply { response: payload.clone(), keep_open: true } }?
+        assert server.has_pending_writes()
+        let _ = server.step<i64, str>(.Some(100_000_000), err_string) { _ => Reply { response: "" } }?
+        let remaining = server.next_deadline_ns() ?? 0
+        assert remaining > 0
+        // Queueing another message without freeing socket space isn't progress.
+        server.publish<str>("queued")
+        assert (server.next_deadline_ns() ?? 0) <= remaining
+
+        // Free socket space for another partial write without draining the whole reply.
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut buf, 500_000)? > 0
+        let _ = server.drain<i64, str>(err_string) { _ => Reply { response: "" } }?
+        assert server.has_pending_writes()
+        assert (server.next_deadline_ns() ?? 0) > remaining
+    }
+}
+
 test "stalled subscriber does not block other requests and disconnects after write timeout" {
     provide { std.sys.Host, ipc.posix.Posix } {
         let dir = make_socket_dir("stall")?
@@ -666,7 +695,7 @@ test "ControlSocket live layer matches fake event sequence and does not block on
         }
         assert !c_bad.receive_response()?.ok
 
-        // 3. Subscription disconnect emits SubscriberClosed.
+        // 3. A completed reply precedes a disconnect observed on the same poll.
         let sub_id: u64 = 0
         {
             let sub = ipc.client.Client.connect(path, "demo", true, 2_000)?
@@ -680,6 +709,7 @@ test "ControlSocket live layer matches fake event sequence and does not block on
                     ipc.service.ControlSocket.reply(sock, id, Reply {
                         response: ipc.message.ControlResponse.success()
                         keep_open: true
+                        after_flush: .Notify(73)
                     })
                 }
                 _ => { assert false }
@@ -687,7 +717,7 @@ test "ControlSocket live layer matches fake event sequence and does not block on
             assert sub.receive_response()?.ok
             assert ipc.service.ControlSocket.subscriber_count(sock) == 1
         }
-        assert ipc.service.ControlSocket.poll(sock, .Some(200_000_000))? == [.SubscriberClosed { id: RequestId { raw: sub_id } }]
+        assert ipc.service.ControlSocket.poll(sock, .Some(200_000_000))? == [.Flushed(73), .SubscriberClosed { id: RequestId { raw: sub_id } }]
         assert ipc.service.ControlSocket.subscriber_count(sock) == 0
 
         // 4. Immediate AfterFlush.Stop flushes reply, stops server, and emits .Stopped exactly once.
