@@ -164,6 +164,32 @@ test "live watcher observes directory entries and regular files inside a watched
     }
 }
 
+test "live watcher follows a retargeted symlink above the immediate parent" {
+    provide { std.sys.Host, configuration.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stark-cfg-ancestor-")?
+        defer dir.close_quiet()
+        for name in ["a", "b"] {
+            let sub = dir.join("$name/sub")?
+            std.sys.Fs.make_dir_all(sub)?
+            write_in_place(std.path.join(sub, "config"), name)?
+        }
+        let link = dir.join("current")?
+        let next = dir.join("next")?
+        std.sys.Fs.symlink("a", link)?
+        std.sys.Fs.symlink("b", next)?
+        let w = FileWatcher.open(dir.join("current/sub/config")?)?
+        defer FileWatcher.close(move w)
+        assert !FileWatcher.poll(w)
+        std.sys.Fs.rename(next, link)?
+        assert FileWatcher.poll(w)
+        FileWatcher.renew(w)
+        write_in_place(dir.join("a/sub/config")?, "old")?
+        assert !FileWatcher.poll(w)
+        write_in_place(dir.join("b/sub/config")?, "new")?
+        assert FileWatcher.poll(w)
+    }
+}
+
 test "live watcher follows relative symlink hops and dangling targets" {
     provide { std.sys.Host, configuration.Live } {
         let dir = std.r#test.TempDir.with_prefix("stark-cfg-chain-")?

@@ -85,34 +85,37 @@ priv fn collect_targets(raw_path: str) -> Vec<str> needs { std.sys.Fs } {
 
     let hops: u64 = 0
     while hops <= MAX_SYMLINK_HOPS {
-        if closest_existing_ancestor(current) is .Some(ancestor) {
+        // lstat follows intermediate links. Resolve the first link before inspecting its suffix.
+        let parts = current.split("/")
+        let prefix = if std.path.is_abs(current) { "/" } else { "" }
+        let rest: u64 = 0
+        while rest < parts.len() {
+            let part = parts[rest]
+            rest += 1
+            if part.is_empty() { continue }
+            prefix = std.path.join(prefix, part)
+            if lstat_kind(prefix) == .Some(.Symlink) { break }
+        }
+        if closest_existing_ancestor(prefix) is .Some(ancestor) {
             add_unique(mut targets, mut seen, ancestor)
-            // If that ancestor itself is a symlink, also watch its parent so retargeting it fires.
-            if lstat_kind(ancestor) == .Some(.Symlink) {
-                if parent_of(ancestor) is .Some(anc_parent) {
-                    add_unique(mut targets, mut seen, anc_parent)
-                }
-            }
         }
 
-        match lstat_kind(current) {
+        match lstat_kind(prefix) {
             .Some(.Symlink) => {
                 if !visited_hops.insert(current.clone()) { break }
-                if parent_of(current) is .Some(hop_parent) {
-                    add_unique(mut targets, mut seen, hop_parent)
-                }
                 let link_target = try {
-                    std.sys.Fs.read_link(current)?
+                    std.sys.Fs.read_link(prefix)?
                 } catch {
                     std.sys.IoError { .. } => break
                 }
                 let next = if std.path.is_abs(link_target) {
-                    std.path.normalize(link_target)
+                    link_target.clone()
                 } else {
-                    let base = parent_of(current) ?? "."
-                    std.path.normalize(std.path.join(base, link_target))
+                    let base = parent_of(prefix) ?? "."
+                    std.path.join(base, link_target)
                 }
-                current = move next
+                for i in rest..parts.len() { next = std.path.join(next, parts[i]) }
+                current = std.path.normalize(next)
                 hops += 1
             }
             .Some(.File) => {
