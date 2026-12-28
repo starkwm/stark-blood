@@ -79,3 +79,7 @@ test "daemon handles stop command" {
     }
 }
 ```
+
+### Custom JSON envelopes
+
+Set `ipc.server.Config.json_payloads` to true for pull-based daemons with their own JSON protocol. The live socket puts the whole document in `request.value` and leaves the command and arguments empty. Reply or publish with `ControlResponse.with_value(document)`. Only that value goes on the wire, with an absent value encoded as JSON null. Handle malformed input through `InvalidRequest`. The fake bus works directly with the in-memory messages. The generic step and drain APIs still use the caller's types.

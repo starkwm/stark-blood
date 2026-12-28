@@ -17,6 +17,8 @@ priv const MAX_DRAIN_ROUNDS: u64 = 64
 pub struct Config {
     pub path: str
     pub service_name: str = "server"
+    /// Pull mode only. Pass the entire JSON document through the message value.
+    pub json_payloads: bool = false
     /// How long an accepted connection may stay open without subscribing. Must be positive.
     pub connection_timeout_ns: u64 = DEFAULT_CONNECTION_TIMEOUT_NS
     /// How long a connection with queued writes may stall without draining. Must be positive.
@@ -118,6 +120,7 @@ pub fn Server.new(config: Config) -> Server fails { ipc.Error } {
         config: Config {
             path: config.path.clone()
             service_name: config.service_name.clone()
+            json_payloads: config.json_payloads
             connection_timeout_ns: config.connection_timeout_ns
             write_timeout_ns: config.write_timeout_ns
         }
@@ -696,7 +699,9 @@ pub fn Server.reply_event(
         s.connections[idx].subscribed = true
         s.connections[idx].idle_deadline_ns = .None
     }
-    let line = encode_line<ipc.message.ControlResponse>(reply.response)
+    let line = if s.config.json_payloads {
+        encode_line<std.json.Value>(reply.response.value.clone() ?? .Null)
+    } else { encode_line<ipc.message.ControlResponse>(reply.response) }
     enqueue_encoded(mut s, idx, move line, reply.after_flush) { _ => {} }
     let _ = finish_pending_stop(mut s, { _ => {} })
 }
@@ -966,6 +971,15 @@ priv fn read_for_event(mut s: Server, idx: u64, mut out: Vec<Event>) needs { std
     let conn_id = s.connections[idx].id
     let .Some(line) = read_line_from_connection(mut s, idx, { _ => {} }) else { return }
     collect_pending_events(mut s, mut out)
+    if s.config.json_payloads {
+        let id = RequestId { raw: conn_id }
+        let raw = try std.json.decode_bytes<std.json.Value>(line)
+        match raw {
+            .Ok(value) => out.push(.Request { id, request: ipc.message.ControlRequest { command: "", value: .Some(value) } })
+            .Err(bad) => out.push(.InvalidRequest { id, error: bad.format() })
+        }
+        return
+    }
     let decoded = try std.json.decode_bytes<ipc.message.ControlRequest>(line)
     match decoded {
         .Ok(request) => out.push(.Request { id: RequestId { raw: conn_id }, request: move request })
@@ -1155,4 +1169,10 @@ priv fn find_newline(bytes: [u8]) -> Option<u64> {
 
 priv fn min_opt(current: Option<u64>, candidate: u64) -> Option<u64> {
     if current is .Some(v) { .Some(std.num.min(v, candidate)) } else { .Some(candidate) }
+}
+
+fn Server.publish_control(mut s: Server, response: ipc.message.ControlResponse) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, ipc.posix.Posix } {
+    if s.config.json_payloads {
+        s.publish<std.json.Value>(response.value.clone() ?? .Null)
+    } else { s.publish<ipc.message.ControlResponse>(response) }
 }

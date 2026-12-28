@@ -124,7 +124,7 @@ pub layer ControlSocket.Live: ControlSocket needs { std.sys.Fs, std.sys.Unix, st
     }
     fn publish(s: Socket, response: ipc.message.ControlResponse) {
         state.with_mutex { mut st =>
-            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.publish<ipc.message.ControlResponse>(response) }
+            if find_slot(st, s.id) is .Some(i) { st.slots[i].server.publish_control(response) }
         }
     }
     fn stop(s: Socket) {
