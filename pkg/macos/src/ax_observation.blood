@@ -1,0 +1,73 @@
+namespace macos.ax
+
+/// One application subscription. Unwatch the descriptor before closing the handle.
+pub linear struct Observation {
+    priv handle: u64
+    pub fd: i32
+}
+
+pub service Changes {
+    fn subscribe(pid: i32) -> Observation fails { Unavailable }
+    fn drain(watch: Observation) -> bool
+    fn close(move watch: Observation)
+}
+
+pub struct Unavailable {}
+
+pub layer Changes.Live: Changes needs { macos.system.Mac } {
+    fn subscribe(pid: i32) -> Observation fails { Unavailable } {
+        let fd: i32 = -1
+        let handle = macos.system.Mac.ax_watch(pid, mut fd)
+        if handle == 0 { fail Unavailable {} }
+        Observation { handle, fd }
+    }
+    fn drain(watch: Observation) -> bool { macos.system.Mac.ax_drain(watch.handle) != 0 }
+    fn close(move watch: Observation) {
+        let Observation { handle, fd: _ } = move watch
+        macos.system.Mac.ax_unwatch(handle)
+    }
+}
+
+pub service ChangeControl {
+    fn changed(pid: i32)
+}
+
+priv struct Subscriptions {
+    next_fd: i32 = 24000
+    owners: Map<i32, i32> = Map.new()
+    pending: Set<i32> = Set.new()
+}
+
+pub layer Changes.Fake: Changes, ChangeControl needs { macos.fake.Control, Accessibility } {
+    let state: std.sync.Shared<std.sync.Mutex<Subscriptions>> = std.sync.Shared.new_mutex<Subscriptions>(Subscriptions {})
+    fn subscribe(pid: i32) -> Observation fails { Unavailable } {
+        if pid <= 0 || !Accessibility.is_trusted(false) { fail Unavailable {} }
+        let fd = state.with_mutex { mut s =>
+            let value = s.next_fd
+            s.next_fd += 1
+            s.owners.insert(value, pid)
+            value
+        }
+        Observation { handle: 0, fd }
+    }
+    fn changed(pid: i32) {
+        let ready = state.with_mutex { mut s =>
+            let fds: Vec<i32> = []
+            for fd in s.owners.keys_view() {
+                if s.owners.lookup(fd) == .Some(pid) && s.pending.insert(fd) { fds.push(fd) }
+            }
+            fds
+        }
+        for fd in ready { macos.fake.Control.ready(fd) }
+    }
+    fn drain(watch: Observation) -> bool {
+        state.with_mutex { mut s => s.pending.remove(watch.fd) }
+    }
+    fn close(move watch: Observation) {
+        let Observation { handle: _, fd } = move watch
+        state.with_mutex { mut s =>
+            let _ = s.owners.remove(fd)
+            let _ = s.pending.remove(fd)
+        }
+    }
+}

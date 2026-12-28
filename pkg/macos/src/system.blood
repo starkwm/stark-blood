@@ -25,6 +25,12 @@ pub shareable extern service Mac {
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn free(address: u64) = "free"
     fn strlen(address: u64) -> u64 = "strlen"
+    fn ax_watch(pid: i32, mut fd: i32) -> u64 = "stark_macos_ax_watch"
+    fn ax_unwatch(handle: u64) = "stark_macos_ax_unwatch"
+    fn ax_drain(handle: u64) -> i32 = "stark_macos_ax_drain"
+    @c_symbol("kCFBooleanFalse")
+    fn boolean_false_symbol() -> std.ffi.Ptr<u64>
+    fn ax_value_create_size(kind: u32, size: CSize) -> u64 = "AXValueCreate"
     fn ax_window_id(element: u64, mut id: u32) -> i32 = "stark_macos_ax_window_id"
     fn ax_has_window_lookup() -> i32 = "stark_macos_ax_has_window_lookup"
     fn load_byte(mut to: u8, from: u64, size: u64) -> u64 = "memcpy"
