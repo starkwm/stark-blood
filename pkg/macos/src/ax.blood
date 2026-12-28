@@ -23,6 +23,9 @@ pub service Accessibility {
     fn window_frame(pid: i32, id: u32) -> Option<macos.Rect>
     /// Moves window `id` owned by `pid` to `point`. Returns whether Accessibility accepted the write.
     fn move_window(pid: i32, id: u32, point: macos.Point) -> bool
+    fn resize_window(pid: i32, id: u32, size: macos.Size) -> bool
+    fn set_minimized(pid: i32, id: u32, minimized: bool) -> bool
+    fn make_main(pid: i32, id: u32) -> bool
     /// Raises window `id` owned by `pid`. Returns whether Accessibility accepted the action.
     fn raise_window(pid: i32, id: u32) -> bool
 }

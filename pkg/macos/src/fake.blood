@@ -13,6 +13,7 @@ pub struct WindowSpec {
     pub is_minimized: bool = false
     pub is_fullscreen: bool = false
     pub is_movable: bool = true
+    pub is_resizable: bool = true
     /// When true, `Accessibility.move_window` returns `false` and leaves the frame unchanged.
     pub refuse_move: bool = false
 }
@@ -457,6 +458,40 @@ priv layer MacCore:
     fn move_window(pid: i32, id: u32, point: macos.Point) -> bool {
         state.with_mutex { mut s => move_window_in(mut s, pid, id, point) }
     }
+    fn resize_window(pid: i32, id: u32, size: macos.Size) -> bool {
+        state.with_mutex { mut s =>
+            let accepted = false
+            for w in mut s.windows {
+                if s.allowed && w.pid == pid && w.id == id && w.is_resizable {
+                    let frame = macos.Rect { x: w.frame.x, y: w.frame.y, width: size.width, height: size.height }
+                    if frame.is_valid() {
+                        w.frame = frame
+                        accepted = true
+                    }
+                }
+            }
+            accepted
+        }
+    }
+    fn set_minimized(pid: i32, id: u32, minimized: bool) -> bool {
+        state.with_mutex { mut s =>
+            let accepted = false
+            for w in mut s.windows {
+                if s.allowed && w.pid == pid && w.id == id {
+                    w.is_minimized = minimized
+                    accepted = true
+                }
+            }
+            accepted
+        }
+    }
+    fn make_main(pid: i32, id: u32) -> bool {
+        state.with_mutex { mut s =>
+            let found = window_frame_in(s, pid, id).is_some()
+            if found { s.focused_window = .Some(id) }
+            found
+        }
+    }
     fn raise_window(pid: i32, id: u32) -> bool {
         state.with_mutex { mut s => raise_window_in(mut s, pid, id) }
     }
@@ -496,4 +531,4 @@ priv layer FakeApps: macos.apps.Apps needs { AppStore } {
 }
 
 /// Every fake layer, sharing one in-memory Mac.
-pub bundle Mac = { MacCore, FakeApps }
+pub bundle Mac = { MacCore, FakeApps, macos.ax.Changes.Fake }

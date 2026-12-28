@@ -26,3 +26,58 @@ test "accessibility trust and invalid-target calls behave safely without prompti
         assert !Accessibility.raise_window(0, 0)
     }
 }
+
+test "window controls respect ownership, resize capability and trust" {
+    provide { macos.fake.Mac } {
+        let frame = macos.Rect { x: 10.0, y: 20.0, width: 100.0, height: 60.0 }
+        macos.fake.Control.set_window(macos.fake.WindowSpec { pid: 4, id: 8, frame })
+        let size = macos.Size { width: 80.0, height: 40.0 }
+        assert !Accessibility.resize_window(5, 8, size)
+        assert Accessibility.resize_window(4, 8, size)
+        assert Accessibility.window_frame(4, 8) == .Some(macos.Rect { x: 10.0, y: 20.0, width: 80.0, height: 40.0 })
+        assert Accessibility.make_main(4, 8)
+        assert Accessibility.focused_window_id() == .Some(8)
+        assert macos.fake.Control.raises().is_empty()
+        assert Accessibility.set_minimized(4, 8, true)
+        assert Accessibility.app_windows(4)[0].is_minimized
+        macos.fake.Control.set_window(macos.fake.WindowSpec { pid: 4, id: 8, frame, is_resizable: false })
+        assert !Accessibility.resize_window(4, 8, size)
+        macos.fake.Control.permit(false)
+        assert !Accessibility.set_minimized(4, 8, false)
+        assert !Accessibility.make_main(4, 8)
+    }
+}
+
+test "live observation rejects invalid owners without prompting" {
+    provide { macos.Live } {
+        let result = try Changes.subscribe(0)
+        match move result {
+            .Ok(watch) => { Changes.close(move watch); assert false }
+            .Err(_) => {}
+        }
+        assert !Accessibility.set_minimized(0, 0, false)
+        assert !Accessibility.resize_window(0, 0, macos.Size { width: 10.0, height: 20.0 })
+        assert !Accessibility.make_main(0, 0)
+    }
+}
+
+test "application observations coalesce bursts and rearm after draining" {
+    provide { macos.fake.Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+        let w = Changes.subscribe(42)?
+        defer Changes.close(move w)
+        macos.loop.MainLoop.watch(l, w.fd)?
+        defer macos.loop.MainLoop.unwatch(l, w.fd)
+        ChangeControl.changed(7)
+        assert !Changes.drain(w)
+        ChangeControl.changed(42)
+        ChangeControl.changed(42)
+        assert macos.loop.MainLoop.next(l, .Some(0))? == .Some(.Ready(w.fd))
+        assert macos.loop.MainLoop.next(l, .Some(0))? == .None
+        assert Changes.drain(w)
+        assert !Changes.drain(w)
+        ChangeControl.changed(42)
+        assert macos.loop.MainLoop.next(l, .Some(0))? == .Some(.Ready(w.fd))
+    }
+}

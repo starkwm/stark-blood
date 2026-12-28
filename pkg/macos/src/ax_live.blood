@@ -218,11 +218,36 @@ priv fn perform_raise(lookup_available: bool, pid: i32, id: u32) -> bool needs {
     macos.system.Mac.ax_perform_action(win, action) == 0
 }
 
+priv fn write_window(pid: i32, id: u32, key: str, value: u64) -> bool needs { macos.system.Mac } {
+    if value == 0 { return false }
+    let win = find_window(has_window_lookup(), pid, id)
+    if win == 0 { return false }
+    defer macos.system.Mac.release(win)
+    let attr = macos.system.cf_string(key)
+    if attr == 0 { return false }
+    defer macos.system.Mac.release(attr)
+    macos.system.Mac.ax_set_attribute(win, attr, value) == 0
+}
+
 pub layer Accessibility.Live: Accessibility needs { macos.system.Mac } {
     fn is_trusted(prompt: bool) -> bool { check_trusted(prompt) }
     fn focused_window_id() -> Option<u32> { read_focused_window(has_window_lookup()) }
     fn app_windows(pid: i32) -> Vec<Window> { read_app_windows(has_window_lookup(), pid) }
     fn window_frame(pid: i32, id: u32) -> Option<macos.Rect> { read_window_frame(has_window_lookup(), pid, id) }
     fn move_window(pid: i32, id: u32, point: macos.Point) -> bool { set_window_position(has_window_lookup(), pid, id, point) }
+    fn resize_window(pid: i32, id: u32, size: macos.Size) -> bool {
+        if !std.f64.is_finite(size.width) || !std.f64.is_finite(size.height) || size.width <= 0.0 || size.height <= 0.0 { return false }
+        let value = macos.system.Mac.ax_value_create_size(AX_VALUE_CGSIZE, macos.system.CSize { width: size.width, height: size.height })
+        if value == 0 { return false }
+        defer macos.system.Mac.release(value)
+        write_window(pid, id, "AXSize", value)
+    }
+    fn set_minimized(pid: i32, id: u32, minimized: bool) -> bool {
+        let sym = if minimized { macos.system.Mac.boolean_true_symbol() } else { macos.system.Mac.boolean_false_symbol() }
+        write_window(pid, id, "AXMinimized", macos.system.symbol_value(sym))
+    }
+    fn make_main(pid: i32, id: u32) -> bool {
+        write_window(pid, id, "AXMain", macos.system.symbol_value(macos.system.Mac.boolean_true_symbol()))
+    }
     fn raise_window(pid: i32, id: u32) -> bool { perform_raise(has_window_lookup(), pid, id) }
 }

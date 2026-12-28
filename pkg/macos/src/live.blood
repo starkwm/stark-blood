@@ -12,4 +12,5 @@ pub bundle Live = {
     macos.displays.Displays.Live,
     macos.windows.Windows.Live,
     macos.ax.Accessibility.Live,
+    macos.ax.Changes.Live,
 }

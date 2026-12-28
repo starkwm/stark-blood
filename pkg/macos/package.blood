@@ -17,6 +17,7 @@ Package {
             "kTIS*",
             "CF*",
             "kCFBooleanTrue",
+            "kCFBooleanFalse",
             "kCFRunLoopDefaultMode",
             "kCFTypeDictionaryKeyCallBacks",
             "kCFTypeDictionaryValueCallBacks",
