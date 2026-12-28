@@ -996,3 +996,27 @@ test "server watch hooks report accepted and closed client descriptors" {
         assert client.receive_response()?.ok
     }
 }
+
+test "custom JSON payloads preserve request envelopes and deferred replies" {
+    provide { std.sys.Host, ipc.Live } {
+        let dir = make_socket_dir("json")?
+        defer remove_dir_quiet(dir)
+        let path = "$dir/c.sock"
+        let sock = ipc.service.ControlSocket.open(Config { path: path.clone(), json_payloads: true })?
+        defer ipc.service.ControlSocket.close(move sock)
+        let client = ipc.client.Client.connect(path, "demo", false, 2000)?
+        defer ipc.client.Client.close(move client)
+        let payload = std.json.decode<std.json.Value>(r#"{"id":"42","command":{"list":{}}}"#)?
+        client.send(payload)?
+        let events = ipc.service.ControlSocket.poll(sock, .Some(0))?
+        assert events.len() == 1
+        let .Request { id, request } = events[0] else { assert false; return }
+        assert request.value == .Some(payload.clone())
+        ipc.service.ControlSocket.reply(sock, id, Reply {
+            response: ipc.message.ControlResponse.with_value(payload.clone()), keep_open: true
+        })
+        assert client.receive<std.json.Value>()? == payload
+        ipc.service.ControlSocket.publish(sock, ipc.message.ControlResponse.with_value(.Str { value: "changed" }))
+        assert client.receive<str>()? == "changed"
+    }
+}
